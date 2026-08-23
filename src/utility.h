@@ -58,6 +58,13 @@ bool path_in_excluded_folder(const std::string_view& path, const std::unordered_
 {
 	for (const auto& filter_path : filter_list)
 	{
+		// An empty prefix would match every path, silently disabling all
+		// profiling - never treat one as a filter.
+		if (filter_path.empty())
+		{
+			continue;
+		}
+
 		if (starts_with(path, filter_path))
 		{
 			return true;
@@ -69,7 +76,7 @@ bool path_in_excluded_folder(const std::string_view& path, const std::unordered_
 
 static bool is_path_acceptable(const std::string_view& path, const std::unordered_set<std::string>& filter_list)
 {
-	if (path[0] == '<')
+	if (path.empty() || path[0] == '<')
 		return false;
 
 	return !path_in_excluded_folder(path, filter_list);

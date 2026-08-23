@@ -235,3 +235,20 @@ Use DPYTRACY_DEDUPLICATE_FUNCTION_DATA_CREATION, disable DPYTRACY_CONSTANT_FUNCT
 - 209ns  57ns
 - OLD PROFILING
 - 507ns 132n
+
+Empty func 7.8
+Pytracy 11.08
+Nothing 0.96
+New APi: 6.555984258651733
+
+
+No tracy: 111.05067316500003
+Legacy: 156.94596899999988
+
+# Scratch benchmark notes (20,000,000 calls, see utils/testPerf.py)
+
+- Empty profiling function: ~7.8 s
+- Tracy profiling enabled (legacy API): ~11.08 s
+- No profiling at all: ~0.96 s
+- Tracy profiling enabled (sys.monitoring API): ~6.56 s
+- Heavier workload (data/gretl scripts), no tracy: ~111.05 s vs legacy: ~156.95 s

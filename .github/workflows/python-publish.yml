@@ -24,7 +24,10 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t"]
+        # NOTE: 3.16 wheels are picked up automatically on Linux through
+        # cibuildwheel's cpython-prerelease enable (pyproject.toml) as soon
+        # as pre-releases become available.
+        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
 
     steps:
     - uses: actions/checkout@v4.2.2

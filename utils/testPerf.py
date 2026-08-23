@@ -8,23 +8,12 @@ pytracy.set_filtered_out_folders([])
 
 
 def a(i):
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
-    pass
     b(i)
 
 def b(i):
     pass
 
-ON_THREAD = True
+ON_THREAD = False
 a(10)
 
 iteration_count = int(os.sys.argv[1])
@@ -40,9 +29,9 @@ def func():
     iter_dur_ms = iter_dur_s  * 1000
     iter_dur_us = iter_dur_ms * 1000
     iter_dur_ns = iter_dur_us * 1000
-    # print(iter_dur_ns)
+    print(iter_dur_ns)
 
-        
+
 if ON_THREAD:
     t = threading.Thread(target=func)
     t.start()

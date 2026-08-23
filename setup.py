@@ -41,10 +41,13 @@ class CMakeBuildExt(build_ext):
 		# Change directory to Tracy repository
 		os.chdir('tracy')
 
-		run(['git', 'checkout', 'v0.12.2'])
+		run(['git', 'checkout', 'v0.14.1'])
 
 		# Run cmake so that it generates shared libraries
 		# Compile with flags -fPIC -Wl and --no-undefined
+		# NOTE: since Tracy 0.13/0.14, TRACY_ENABLE defaults to OFF and must
+		# be passed explicitly, otherwise libTracyClient.a is built as a
+		# no-op and the extension fails to import (undefined zone symbols).
 		if os.name == "posix":
 			cxx_flags = "-fPIC"
 		elif os.name == "nt":
@@ -54,7 +57,7 @@ class CMakeBuildExt(build_ext):
 
 		build_type = "Debug" if self.debug else "Release"
 
-		check_call(['cmake', '.', f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_BUILD_TYPE={build_type}', '-DTRACY_STATIC=ON'])
+		check_call(['cmake', '.', f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_BUILD_TYPE={build_type}', '-DTRACY_STATIC=ON', '-DTRACY_ENABLE=ON'])
 
 		# # Run make to build Tracy
 		check_call(['cmake', '--build', '.', '--config', build_type])
@@ -102,7 +105,6 @@ class CMakeBuildExt(build_ext):
 		if os.getenv("SPECIAL_ARGS") is not None:
 			extra_compile_args.extend(os.getenv("SPECIAL_ARGS").split(" "))
 		print("Extra compile args: ", extra_compile_args)
-
 
 		if self.debug:
 			if os.name == "nt":

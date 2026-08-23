@@ -1,60 +1,73 @@
-# pytracy
+# PyTracy
 
-PyTracy is a Python package that enables you to profile your code using the Tracy profiler, a real-time, nanosecond-resolution tool designed for games and applications. With minimal performance overhead, PyTracy integrates seamlessly with your Python code and visualizes profiling results in the Tracy profiler interface.
+**PyTracy** is a Python package that connects your code to the [Tracy profiler](https://github.com/wolfpld/tracy), a real-time, nanosecond-resolution profiling tool originally designed for games and high-performance applications.
+With minimal setup, PyTracy lets you capture detailed profiling data from Python and visualize it instantly in the Tracy GUI.
 
 ## Features
-- Low overhead: Tracy profiler introduces only 273ns additional overhead per function call, compared to ~62ns for untraced functions. (See the [Performance](#performance) section for more details.)
-- Easy integration: PyTracy integrates seamlessly with your Python code, requiring minimal setup to start profiling.
-- Multithreading support: Works with multithreaded applications, including full support for free-threaded Python in version 3.13.
 
-## Installation 
+* **Low overhead** – see [Performance](#performance) for benchmark results.
+* **Easy to use** – enable tracing with two lines of code.
+* **Multithreading support** – works with multithreaded applications, including free-threaded Python (3.13).
+* **Seamless integration** – profiling results show up directly in the Tracy GUI.
 
-Download the pytracy package using the following command:
-`pip install pytracy`
+Supported Python versions: **3.11 – 3.16** (including free-threaded builds and
+pre-releases; on Python 3.12+ pytracy uses the low-overhead
+[`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) API).
 
-You will also need the Tracy profiler to connect to the profiled application. Download it from the  [Tracy Github releases page](https://github.com/wolfpld/tracy/releases/tag/v0.11.1). 
-- For Windows, an executable is provided by the author.
-- For Linux, you need to build it from the source. Refer to Tracy documentation for build instructions
+## Installation
+
+Install PyTracy from PyPI:
+
+```bash
+pip install pytracy
+```
+
+You will also need the Tracy GUI to view profiling data:
+
+* **Windows**: download the prebuilt executable from the [Tracy releases page](https://github.com/wolfpld/tracy/releases/latest).
+* **Linux**: build Tracy from source (see Tracy documentation for instructions).
 
 ## Usage
-1. Enable profiling in your Python code:
-```(python)
-import pytracy
-pytracy.enable_tracing(True)
-```
-2. Run your Python script as usual.
-3. Open the Tracy profiler and click "Connect" to start profiling.
 
-## Limitations:
-- No support for functions run with multiprocessing.
+1. Import and enable tracing in your Python code:
+
+   ```python
+   import pytracy
+   pytracy.enable_tracing(True)
+   ```
+
+2. Run your Python script as usual.
+3. Open the Tracy GUI and click **Connect** to start profiling.
+
+## Limitations
+* **Multiprocessing is not supported**.
+* **[Incompatible with PyTorch Torch.compile](https://buttondown.com/weekly-project-news/archive/weekly-github-report-for-pytorch-july-21-2025-9902/)**. 
+
+### Verification tests
+
+`tests/test_capture.py` verifies real captures end-to-end: it runs scenario scripts under a `tracy-capture-daemon`, exports the traces with `tracy-csvexport` and asserts on recorded zone counts, filtering and thread handling (including stress scenarios with numpy, asyncio and thread pools). Build the Tracy CLI tools from a checkout with `scripts/build_tracy_tools.sh`; the tests skip automatically when the tools are missing.
+
+```bash
+python3 -m unittest tests.test_capture -v
+```
 
 ## Performance
-PyTracy code impacts the function call and return time, as it has to send those events to the Tracy profiler.
-To measure that acurately, the we have to compare the time taken by an empty function and a function with the Tracy profiler enabled. This has been done in the utils/testPer.py.
 
-We have measured 3 cases:
-- No profiling, just the function call and return
-- Tracy profiling enabled
-- Profiling enabled, but the profiler callback is an empty function
+Profiling adds overhead to function calls, since each call/return event must be reported. To measure this, we compare three scenarios:
 
-The third scenario is used to show the overhead of the Python tracing API itself. The results are as follows:
+1. **No profiling** – plain function call/return.
+2. **Tracy profiling enabled** – events sent to Tracy.
+3. **Empty profiling function** – profiling enabled, but callback does nothing (isolates Python’s profiling API overhead).
 
-| Case | Time taken per 20 000 000 calls (s) | Time taken per call (ns) |
-| --- | --- | --- |
-| No Profiling | 6,721 | 62 |
-| Tracy profiling enabled | 1,247 | 336 |
-| Empty profiling function | 6,339 | 317 |
+Benchmarks are available in `utils/testPerf.py`. Keep in mind that this is a worst case scenario, where we only measure function calls. 
 
-The overhead of the Tracy profiler is 273ns per function call (336ns - 62ns), where most of the overhead is due to the Python tracing API itself. The overhead of the Python tracing API is 255ns per function call (317ns - 62ns).
+Starting with Python 3.12, the new [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) API replaces [`sys.setprofile`](https://docs.python.org/3/library/sys.html#sys.setprofile), cutting overhead significantly.
 
-## Goals for 0.3.0 release
-- Add Mac support
-- Shutdown and startup during program execution
-- Allow runtime switching of tracing modes.
-- Easy integration with python logging
+### Benchmark Results (20,000,000 calls)
 
-## Goals for 0.4.0 release
-- Offline mode - save trace to file
-- Preinitialize all of the code objects, to avoid additional runtime overhead
-
-
+| Case                                | Python 3.11 (`sys.setprofile`) | Per Call (ns) | Python 3.13 (`sys.monitoring`) | Per Call (ns) |
+| ----------------------------------- | ------------------------------ | ------------- | ------------------------------ | ------------- |
+| No Profiling                        | 1.310 s                        | 66 ns         | 0.968 s                        | 48 ns         |
+| Empty profiling function (baseline) | 7.857 s                        | 393 ns        | 8.162 s                        | 408 ns        |
+| Tracy profiling enabled (old API)   | 11.291 s                       | 565 ns        | 12.303 s                       | 615 ns        |
+| Tracy profiling enabled (new API)   | –                              | –             | 7.443 s                        | 372 ns        |
