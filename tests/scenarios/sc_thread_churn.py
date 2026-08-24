@@ -5,7 +5,8 @@ a new thread, causing bogus pops and crashes on an empty deque.
 """
 
 import threading
-import time
+
+from _flush import hold
 
 import pytracy
 
@@ -14,15 +15,12 @@ pytracy.enable_tracing(True)
 N_THREADS = 64
 ITERS = 50
 
-
 def test_function():
 	pass
-
 
 def worker():
 	for _ in range(ITERS):
 		test_function()
-
 
 if __name__ == "__main__":
 	threads = [threading.Thread(target=worker) for _ in range(N_THREADS)]
@@ -32,4 +30,4 @@ if __name__ == "__main__":
 	for t in threads:
 		t.join()
 
-	time.sleep(1.5)
+	hold()

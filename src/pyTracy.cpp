@@ -540,6 +540,12 @@ static void initialize_filtering(PyTracyState& state)
 // exactly the OS thread's lifetime, so a recycled pthread id can never alias
 // a dead thread's stack (the old global id-keyed map could, which made the
 // hook pop zones that were never pushed and crash on an empty deque).
+//
+// NOTE: ThreadData is intentionally never freed - there is no safe hook to
+// invalidate TLS pointers in other threads without racing in-flight trace
+// events. Residual cost is ~100 bytes per thread ever profiled; the zone
+// stacks themselves are freed as soon as calls balance out. Valgrind runs
+// suppress this known allocation (scripts/pytracy-valgrind.supp).
 static thread_local ThreadData* current_thread_data = nullptr;
 static ThreadData* get_current_thread_data(PyFrameObject* frame, bool& just_initialized, bool seed_call_stack)
 {
@@ -1066,7 +1072,6 @@ static void set_tracing_internal(PyTracyState& state)
 		setprofile(py::none());
 		PyEval_SetProfile(NULL, NULL);
 #endif
-
 	}
 	else if (state.tracing_mode == TracingMode::All)
 	{

@@ -6,21 +6,18 @@ an empty stack (which used to read out-of-bounds memory and crash release
 builds) or disabling tracing for everyone.
 """
 
-import time
+from _flush import hold
 
 import pytracy
 
-
 def helper(x):
 	return x * 2
-
 
 def work(n):
 	total = 0
 	for i in range(n):
 		total += helper(i)
 	return total
-
 
 if __name__ == "__main__":
 	# Warm up WITHOUT tracing so these frames exist before the hook.
@@ -32,4 +29,4 @@ if __name__ == "__main__":
 	assert work(5) == 20
 	assert work(5) == 20
 
-	time.sleep(1.5)
+	hold()

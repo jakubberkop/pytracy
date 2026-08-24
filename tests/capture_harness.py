@@ -31,9 +31,10 @@ CSVEXPORT_BIN = Path(os.environ.get("TRACY_CSVEXPORT_BIN", REPO_ROOT / "build/to
 
 # How long the harness waits for the daemon to persist a trace after the
 # client disconnects, and how long scenarios stay alive to let the Tracy
-# client flush its queues.
+# client flush its queues. Generous values: under CPU load the worker
+# thread can lag, which would truncate late zones from the trace.
 TRACE_TIMEOUT_S = 30
-FLUSH_SLEEP_S = 1.5
+FLUSH_SLEEP_S = 3.0
 
 
 @dataclass
@@ -48,6 +49,11 @@ class Zone:
     min_ns: int
     max_ns: int
     std_ns: int
+
+    def identity(self) -> tuple:
+        """Version-stable part of a zone: what both profiler APIs must
+        report identically (timings are expected to differ)."""
+        return (self.name, self.src_file, self.src_line, self.counts)
 
 
 def tools_available() -> bool:
@@ -71,10 +77,11 @@ def _port_available(port: int) -> bool:
 class CaptureSession:
     """Runs one scenario under a fresh capture daemon."""
 
-    def __init__(self, scenario: str):
+    def __init__(self, scenario: str, python_bin: str | None = None):
         self.scenario_path = SCENARIO_DIR / scenario
         if not self.scenario_path.exists():
             raise FileNotFoundError(f"Scenario not found: {self.scenario_path}")
+        self.python_bin = python_bin or _python_bin()
         self.port = TRACY_DISCOVERY_PORT
         self.output_dir = REPO_ROOT / "build" / "test_captures" / f"{self.scenario_path.stem}_{os.getpid()}_{int(time.time())}"
         self.scenario_stdout = ""
@@ -94,9 +101,15 @@ class CaptureSession:
         shutil.rmtree(self.output_dir, ignore_errors=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+        self.daemon_log = None
+        daemon_stdout = subprocess.PIPE
+        if os.environ.get("PYTRACY_HARNESS_DEBUG"):
+            self.daemon_log = open(self.output_dir / "daemon.log", "w")
+            daemon_stdout = self.daemon_log
+
         self.daemon = subprocess.Popen(
             [str(CAPTURE_BIN), "-o", str(self.output_dir), "-p", str(self.port)],
-            stdout=subprocess.PIPE,
+            stdout=daemon_stdout,
             stderr=subprocess.STDOUT,
             text=True,
         )
@@ -112,14 +125,22 @@ class CaptureSession:
             pythonpath.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(pythonpath)
 
-        self.scenario_process = subprocess.Popen(
-            [str(_python_bin()), str(self.scenario_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            cwd=str(REPO_ROOT),
-        )
+        try:
+            self.scenario_process = subprocess.Popen(
+                [self.python_bin, str(self.scenario_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=str(REPO_ROOT),
+            )
+        except BaseException:
+            # Never leak an already-running daemon when the scenario cannot
+            # even be started (missing interpreter etc.) - it would hold UDP
+            # 8086 and break every subsequent session.
+            self.daemon.terminate()
+            self.daemon.wait(timeout=10)
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -168,7 +189,10 @@ class CaptureSession:
                 f"stdout:\n{self.scenario_stdout}\nstderr:\n{self.scenario_stderr}"
             )
 
-    def zones(self) -> dict[str, Zone]:
+    def zone_rows(self) -> list[Zone]:
+        """All exported rows - csvexport keys zones by (name, source line),
+        so the same display name can appear multiple times (e.g. several
+        distinct ``<genexpr>`` instances)."""
         out = subprocess.run(
             [str(CSVEXPORT_BIN), str(self.trace_file)],
             check=True,
@@ -176,25 +200,32 @@ class CaptureSession:
             stderr=subprocess.PIPE,
         ).stdout.decode("utf-8")
 
-        rows: dict[str, Zone] = {}
+        rows: list[Zone] = []
         lines = out.splitlines()
         for line in lines[1:]:
             if not line.strip():
                 continue
             fields = line.split(",")
-            rows[fields[0]] = Zone(
-                name=fields[0],
-                src_file=fields[1],
-                src_line=int(fields[2]),
-                total_ns=int(fields[3]),
-                total_perc=float(fields[4]),
-                counts=int(fields[5]),
-                mean_ns=int(fields[6]),
-                min_ns=int(fields[7]),
-                max_ns=int(fields[8]),
-                std_ns=float(fields[9]),
+            rows.append(
+                Zone(
+                    name=fields[0],
+                    src_file=fields[1],
+                    src_line=int(fields[2]),
+                    total_ns=int(fields[3]),
+                    total_perc=float(fields[4]),
+                    counts=int(fields[5]),
+                    mean_ns=int(fields[6]),
+                    min_ns=int(fields[7]),
+                    max_ns=int(fields[8]),
+                    std_ns=float(fields[9]),
+                )
             )
         return rows
+
+    def zones(self) -> dict[str, Zone]:
+        """Convenience view keyed by zone name (last row wins for
+        duplicated display names; prefer zone_rows() for precision)."""
+        return {zone.name: zone for zone in self.zone_rows()}
 
 
 def _python_bin() -> str:

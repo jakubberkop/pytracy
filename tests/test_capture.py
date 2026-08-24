@@ -8,6 +8,7 @@ The Tracy tools are built from a Tracy checkout (see
 scripts/build_tracy_tools.sh); tests are skipped when they are missing.
 """
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -137,6 +138,32 @@ class CaptureComplexFrameworks(_CaptureTestCase):
 
 
 @REQUIRES_TOOLS
+class CaptureExternalLibraries(_CaptureTestCase):
+	scenario = "sc_external_libs.py"
+
+	def test_c_and_extension_boundaries_record_exactly(self):
+		session = self.runScenario()
+		session.require_success()
+		zones = session.zones()
+		have_numpy = "HAVE_NUMPY: True" in session.scenario_stdout
+
+		self.assertEqual(zones["compress_chunk"].counts, 20)
+		self.assertEqual(zones["digest_chunk"].counts, 20)
+		self.assertEqual(zones["populate_db"].counts, 1)
+		self.assertEqual(zones["query_db"].counts, 1)
+		self.assertEqual(zones["failing_call"].counts, 6)
+
+		if have_numpy:
+			self.assertEqual(zones["numpy_eigh_small"].counts, 1)
+
+		for zone in zones.values():
+			self.assertFalse(
+				"site-packages" in zone.src_file or "/lib/python3" in zone.src_file,
+				f"Third-party/stdlib zone leaked: {zone.name} @ {zone.src_file}",
+			)
+
+
+@REQUIRES_TOOLS
 class CaptureGeneratorsAsync(_CaptureTestCase):
 	scenario = "sc_generators_async.py"
 
@@ -150,6 +177,84 @@ class CaptureGeneratorsAsync(_CaptureTestCase):
 		# PY_START fires once per coroutine; PY_RESUME once per suspension -
 		# both push a zone named coro_worker, so expect start+resume counts.
 		self.assertGreaterEqual(zones["coro_worker"].counts, 8)
+
+
+OLD_API_PYTHON = os.environ.get("PYTRACY_OLD_API_PYTHON")
+
+EQUIVALENCE_SCENARIOS = [
+    # (scenario, {zone name: expected call count})
+    ("sc_control_flow.py", {"<module>": 1, "aaa": 10, "bbb": 10}),
+    (
+        "sc_external_libs.py",
+        {
+            "<module>": 1,
+            "compress_chunk": 20,
+            "digest_chunk": 20,
+            "populate_db": 1,
+            "query_db": 1,
+            "failing_call": 6,
+        },
+    ),
+]
+
+
+# Since Python 3.12 (PEP 709) list/set/dict comprehensions are inlined into
+# their enclosing frame: they no longer produce frames, so the interpreter
+# itself never reports call/return events for them. Those zone rows exist
+# only on the legacy-API interpreter and are excluded from the comparison;
+# everything else - including generator expressions, which stay real frames
+# on every version - must match EXACTLY.
+PEP709_INLINED_FRAMES = {"<listcomp>", "<setcomp>", "<dictcomp>"}
+
+
+@unittest.skipUnless(
+    OLD_API_PYTHON,
+    "Set PYTRACY_OLD_API_PYTHON to a Python <3.12 interpreter (legacy sys.setprofile build of pytracy) to compare both APIs",
+)
+@REQUIRES_TOOLS
+class CaptureApiEquivalence(unittest.TestCase):
+	"""The legacy (sys.setprofile) and the new (sys.monitoring) API must
+	report EXACTLY the same profiling results - identical zones with
+	identical names, source files, lines and call counts."""
+
+	def _zone_rows(self, scenario: str, python_bin: str | None):
+		with CaptureSession(scenario, python_bin=python_bin) as session:
+			pass
+		session.require_success()
+		return session.zone_rows()
+
+	def test_old_and_new_api_report_identical_zones(self):
+		for scenario, expected_counts in EQUIVALENCE_SCENARIOS:
+			with self.subTest(scenario=scenario):
+				old_rows = self._zone_rows(scenario, OLD_API_PYTHON)
+				new_rows = self._zone_rows(scenario, None)  # current interpreter -> sys.monitoring
+
+				old_identity = sorted(
+					zone.identity() for zone in old_rows if zone.name not in PEP709_INLINED_FRAMES
+				)
+				new_identity = sorted(
+					zone.identity() for zone in new_rows if zone.name not in PEP709_INLINED_FRAMES
+				)
+
+				self.assertEqual(
+					old_identity,
+					new_identity,
+					f"Legacy and monitoring APIs disagree on {scenario}",
+				)
+
+				by_name = {zone.name: zone.counts for zone in new_rows}
+
+				for name, count in expected_counts.items():
+					self.assertIn(name, by_name, f"Missing zone {name} in {scenario}")
+					self.assertEqual(by_name[name], count, f"Wrong count for {name} in {scenario}")
+
+	def test_comprehension_frames_follow_interpreter_semantics(self):
+		rows = self._zone_rows("sc_external_libs.py", OLD_API_PYTHON)
+		names = {zone.name for zone in rows}
+		self.assertTrue(
+			names & PEP709_INLINED_FRAMES,
+			"Legacy interpreter (<3.12) must still record comprehension frames",
+		)
 
 
 if __name__ == "__main__":

@@ -10,8 +10,9 @@
 
 import asyncio
 import sqlite3
-import time
 from concurrent.futures import ThreadPoolExecutor
+
+from _flush import hold
 
 import pytracy
 
@@ -23,24 +24,19 @@ try:
 except ImportError:
 	HAVE_NUMPY = False
 
-
 def numpy_kernel(a):
 	return a @ a.T
-
 
 def task_body(i):
 	return i * i
 
-
 def db_step(cur):
 	cur.execute("SELECT 1 + 1").fetchall()
-
 
 async def amain(n):
 	with ThreadPoolExecutor(max_workers=4) as pool:
 		futures = [asyncio.get_running_loop().run_in_executor(pool, task_body, i) for i in range(n)]
 		return await asyncio.gather(*futures)
-
 
 if __name__ == "__main__":
 	# Phase 1: everything enabled.
@@ -71,6 +67,6 @@ if __name__ == "__main__":
 	phase3_results = [task_body(i) for i in range(100, 111)]
 	assert sum(phase3_results) == sum(i * i for i in range(100, 111))
 
-	time.sleep(1.5)
+	hold()
 
 	print("HAVE_NUMPY:", HAVE_NUMPY)

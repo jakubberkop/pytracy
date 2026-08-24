@@ -51,6 +51,18 @@ You will also need the Tracy GUI to view profiling data:
 python3 -m unittest tests.test_capture -v
 ```
 
+Set `PYTRACY_OLD_API_PYTHON` to a Python <3.12 interpreter (with a matching pytracy build) to additionally verify that the legacy `sys.setprofile` backend reports exactly the same zones as the new `sys.monitoring` backend:
+
+```bash
+PYTRACY_OLD_API_PYTHON=/path/to/python3.11 python3 -m unittest tests.test_capture.CaptureApiEquivalence
+```
+
+The same scenarios can be checked for memory errors under valgrind/memcheck (`scripts/run_valgrind.sh [python]`; intentional process-lifetime allocations are suppressed via `scripts/pytracy-valgrind.supp`):
+
+```bash
+scripts/run_valgrind.sh          # uses venv313/bin/python by default
+```
+
 ## Performance
 
 Profiling adds overhead to function calls, since each call/return event must be reported. To measure this, we compare three scenarios:
@@ -65,9 +77,12 @@ Starting with Python 3.12, the new [`sys.monitoring`](https://docs.python.org/3/
 
 ### Benchmark Results (20,000,000 calls)
 
-| Case                                | Python 3.11 (`sys.setprofile`) | Per Call (ns) | Python 3.13 (`sys.monitoring`) | Per Call (ns) |
-| ----------------------------------- | ------------------------------ | ------------- | ------------------------------ | ------------- |
-| No Profiling                        | 1.310 s                        | 66 ns         | 0.968 s                        | 48 ns         |
-| Empty profiling function (baseline) | 7.857 s                        | 393 ns        | 8.162 s                        | 408 ns        |
-| Tracy profiling enabled (old API)   | 11.291 s                       | 565 ns        | 12.303 s                       | 615 ns        |
-| Tracy profiling enabled (new API)   | –                              | –             | 7.443 s                        | 372 ns        |
+Reproduce with `python utils/perf_compare.py [iterations] [repeats]`. Methodology: the benchmark thread is pinned to the currently idlest CPU core (sampled from `/proc/stat`), every case runs 3 times and only the fastest run is reported, and the system load average is logged alongside each result. Numbers below were measured with load average < 3 on an otherwise idle machine (Intel i7-10700, best of 3).
+
+| Case                              | Python 3.11 (`sys.setprofile`) | Per Call | Python 3.13 (`sys.monitoring`) | Per Call |
+| --------------------------------- | ------------------------------ | -------- | ------------------------------ | -------- |
+| No profiling                      | 1.405 s                        | 70 ns    | 1.147 s                        | 57 ns    |
+| Empty profiler callback (API cost) | 6.916 s                       | 346 ns   | 5.715 s                        | 286 ns   |
+| PyTracy profiling enabled         | 10.584 s                       | 529 ns   | 6.963 s                        | 348 ns   |
+
+On Python 3.12+ the `sys.monitoring` backend makes traced calls ~34% cheaper end-to-end (348 ns vs 529 ns per call); most of the remaining overhead comes from the interpreter's profiling machinery itself (286 ns), with PyTracy adding only ~62 ns per call on top of an empty callback.

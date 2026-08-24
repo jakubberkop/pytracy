@@ -1,0 +1,23 @@
+# Valgrind suppressions for pytracy.
+#
+# ThreadData instances are intentionally never freed: there is no safe way
+# to invalidate the thread_local pointers held by other threads without
+# racing in-flight trace events (see the note at current_thread_data in
+# src/pyTracy.cpp). Residual cost is ~100 bytes per thread ever profiled.
+#
+# NOTE: valgrind matches fun: against MANGLED names on this toolchain, so
+# both a mangled-pattern entry and a demangled fallback are provided.
+{
+    pytracy-ThreadData-intentional-lifetime
+    Memcheck:Leak
+    match-leak-kinds: definite,indirect
+    fun:_Znwm
+    fun:_Z*get_current_thread_data_impl*
+}
+{
+    pytracy-ThreadData-intentional-lifetime-demangled
+    Memcheck:Leak
+    match-leak-kinds: definite,indirect
+    fun:operator new*
+    fun:get_current_thread_data_impl*
+}
