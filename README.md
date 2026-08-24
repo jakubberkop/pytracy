@@ -1,5 +1,9 @@
 # PyTracy
 
+[![Tests](https://github.com/jakubberkop/pytracy/actions/workflows/tests.yml/badge.svg)](https://github.com/jakubberkop/pytracy/actions/workflows/tests.yml)
+[![PyPI](https://img.shields.io/pypi/v/pytracy)](https://pypi.org/project/pytracy/)
+[![Python](https://img.shields.io/pypi/pyversions/pytracy)](https://pypi.org/project/pytracy/)
+
 **PyTracy** is a Python package that connects your code to the [Tracy profiler](https://github.com/wolfpld/tracy), a real-time, nanosecond-resolution profiling tool originally designed for games and high-performance applications.
 With minimal setup, PyTracy lets you capture detailed profiling data from Python and visualize it instantly in the Tracy GUI.
 
@@ -10,6 +14,7 @@ With minimal setup, PyTracy lets you capture detailed profiling data from Python
 * **Multithreading support** – works with multithreaded applications, including free-threaded Python (3.13).
 * **Seamless integration** – profiling results show up directly in the Tracy GUI.
 
+Supported platforms: **Windows and Linux** (macOS is not supported).
 Supported Python versions: **3.11 – 3.16** (including free-threaded builds and
 pre-releases; on Python 3.12+ pytracy uses the low-overhead
 [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) API).
@@ -39,7 +44,34 @@ You will also need the Tracy GUI to view profiling data:
 2. Run your Python script as usual.
 3. Open the Tracy GUI and click **Connect** to start profiling.
 
+## API reference
+
+```python
+import pytracy
+```
+
+| Function | Description |
+| -------- | ----------- |
+| `enable_tracing(enabled: bool)` | Starts or stops tracing. |
+| `set_filtering_mode(stdlib: bool, third_party: bool, user: bool)` | Sets which folder categories are ignored; resets any folders set via `set_filtered_out_folders`. By default stdlib and third-party folders are ignored. |
+| `get_filtered_out_folders() -> list[str]` | Returns the current ignore list. |
+| `set_filtered_out_folders(files: list[str])` | Manually sets which folders are ignored when tracing. |
+| `log(message: str)` | Logs a message to the Tracy GUI via `TracyMessage`. |
+
+The package ships type stubs (`py.typed`), so all functions are visible to type checkers.
+
+### Behavioral notes between Python versions
+
+* On Python **< 3.12** pytracy uses the `sys.setprofile` API, on **3.12+** it
+  uses `sys.monitoring`. Both report identical zones; the one documented
+  difference is that inlined comprehension frames (PEP 709) only produce
+  their own zones on Python < 3.12 — newer interpreters no longer create
+  those frames at all.
+* Importing `pytracy` only initializes default filters; tracing stays off
+  until `pytracy.enable_tracing(True)` is called.
+
 ## Limitations
+* **macOS is not supported** (no wheels are built or published).
 * **Multiprocessing is not supported**.
 * **[Incompatible with PyTorch Torch.compile](https://buttondown.com/weekly-project-news/archive/weekly-github-report-for-pytorch-july-21-2025-9902/)**. 
 

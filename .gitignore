@@ -168,3 +168,5 @@ x64/
 *.vcxproj.user
 
 *.pdb
+# Vendored Tracy checkout (scripts/vendor_tracy.sh)
+/tracy/

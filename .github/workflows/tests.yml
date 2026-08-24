@@ -1,0 +1,143 @@
+# Runs the pytracy test suite on every push and pull request.
+#
+# The end-to-end capture suite (tests/test_capture.py) builds the Tracy CLI
+# tools (tracy-capture-daemon + tracy-csvexport), runs scenario scripts with
+# tracing enabled and asserts on the recorded zones. The equivalence job
+# additionally gates releases on the legacy sys.setprofile backend reporting
+# exactly the same zones as the sys.monitoring backend.
+
+name: Tests
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-linux:
+    name: Linux / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14"]
+
+    steps:
+    - uses: actions/checkout@v4.2.2
+      with:
+        submodules: true
+
+    - name: Setup Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+        allow-prereleases: true
+
+    - name: Install build dependencies
+      run: pip install setuptools wheel numpy
+
+    - name: Build Tracy CLI tools
+      run: scripts/build_tracy_tools.sh
+
+    - name: Build extension
+      run: python setup.py build_ext --inplace
+
+    - name: Run tests
+      env:
+        PYTRACY_FLUSH_SLEEP: "5"
+      run: |
+        export PYTHONPATH="$PWD/extra"
+        python -m unittest tests.test_capture tests.test_threads tests.test_control_flow -v
+
+  equivalence-linux:
+    # Gates on old-vs-new API zone identity: the legacy sys.setprofile build
+    # must report exactly the same zones as the sys.monitoring build.
+    name: API equivalence (3.11 vs 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+    - uses: actions/checkout@v4.2.2
+      with:
+        submodules: true
+
+    - name: Setup Python 3.11 (legacy API)
+      id: py311
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Setup Python 3.13 (monitoring API)
+      id: py313
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    - name: Install build dependencies
+      run: |
+        "${{ steps.py311.outputs.python-path }}" -m pip install setuptools wheel numpy
+        "${{ steps.py313.outputs.python-path }}" -m pip install setuptools wheel numpy
+
+    - name: Build Tracy CLI tools
+      run: scripts/build_tracy_tools.sh
+
+    - name: Build extension for both interpreters
+      run: |
+        "${{ steps.py311.outputs.python-path }}" setup.py build_ext --inplace
+        "${{ steps.py313.outputs.python-path }}" setup.py build_ext --inplace
+
+    - name: Run capture suite with equivalence check
+      env:
+        PYTRACY_OLD_API_PYTHON: ${{ steps.py311.outputs.python-path }}
+        PYTRACY_FLUSH_SLEEP: "5"
+      run: |
+        export PYTHONPATH="$PWD/extra"
+        "${{ steps.py313.outputs.python-path }}" -m unittest tests.test_capture -v
+
+  test-windows:
+    name: Windows / Python ${{ matrix.python-version }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.13t"]
+
+    steps:
+    - uses: actions/checkout@v4.2.2
+      with:
+        submodules: true
+
+    - name: Setup Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+        allow-prereleases: true
+
+    - name: Install build dependencies
+      run: pip install setuptools wheel numpy
+
+    - name: Build Tracy CLI tools
+      shell: bash
+      run: scripts/build_tracy_tools.sh
+
+    - name: Build extension
+      run: python setup.py build_ext --inplace
+
+    - name: Run tests
+      shell: bash
+      env:
+        PYTRACY_FLUSH_SLEEP: "5"
+      run: |
+        export PYTHONPATH="$PWD/extra"
+        python -m unittest tests.test_capture tests.test_threads tests.test_control_flow -v

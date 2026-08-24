@@ -252,3 +252,20 @@ Legacy: 156.94596899999988
 - No profiling at all: ~0.96 s
 - Tracy profiling enabled (sys.monitoring API): ~6.56 s
 - Heavier workload (data/gretl scripts), no tracy: ~111.05 s vs legacy: ~156.95 s
+
+# Helgrind on free-threaded CPython 3.13t (2026-08-24)
+
+Ran `valgrind --tool=helgrind` over `tests/scenarios/sc_thread_churn.py`
+(64 threads x 50 iterations) with the free-threaded build:
+
+- 2,000 race reports total - **zero** have their innermost conflicting
+  access inside pyTracy.cpp. All reports bottom out in CPython's own
+  biased/deferred refcounting (`Py_DECREF` / `_Py_atomic_store_uint32_relaxed`),
+  which Helgrind cannot model; pytracy frames appear only as pass-through
+  callers.
+- Baseline without pytracy (plain 3.13t, trivial threading script):
+  **78,259 errors**. The noise is entirely pre-existing interpreter noise.
+
+Conclusion: no data races attributable to pytracy were found on the
+free-threaded build. A TSan-built CPython would be the cleaner instrument,
+but requires a custom interpreter build.

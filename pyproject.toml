@@ -1,13 +1,17 @@
 [project]
 name = "pytracy"
-version = "0.0.2"
+version = "1.0.0"
+description = "python package for tracing the performance of python code"
+readme = "README.md"
 authors = [
   { name="Jakub Berkop", email="jakub.berkop@gmail.com" },
 ]
-readme = "README.md"
-description = "python package for tracing the performance of python code"
 requires-python = ">=3.11.0"
+license = "MIT"
+license-files = ["LICENSE.txt", "extra/THIRD_PARTY_LICENSES.txt"]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -15,16 +19,18 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: 3.16",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
 ]
 
 [build-system]
-requires = ["setuptools", "wheel"]
+# setuptools >= 77 is required for PEP 639 license expressions.
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-license-files = ["LICENSE.txt", "extra/THIRD_PARTY_LICENSES.txt"]
+# The pytracy package (typed stubs) lives under extra/.
 
 [tool.setuptools.packages.find]
 where = ["extra"]
@@ -34,4 +40,6 @@ where = ["extra"]
 
 [tool.cibuildwheel]
 enable = ["cpython-freethreading", "cpython-prerelease"]
-skip = ["pp*", "*aarch64", "*ppc64le", "*s390x"]
+# Windows and Linux only - macOS is not supported (no Apple Silicon or
+# Intel macOS wheels are built or published).
+skip = ["pp*", "*macosx*", "*aarch64", "*ppc64le", "*s390x"]

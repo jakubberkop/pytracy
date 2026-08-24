@@ -88,13 +88,22 @@ jobs:
         path: dist
         merge-multiple: true
 
+    - uses: actions/checkout@v4.2.2
+      with:
+        submodules: true
+
     - name: Set up Python
       uses: actions/setup-python@v5.3.0
 
     - name: Install dependencies
-      run: pip install twine
+      run: pip install build twine
 
-    - name: Publish wheels to PyPI
+    # The sdist vendors the Tracy client sources (see MANIFEST.in), so it
+    # installs without git/network and can be published alongside wheels.
+    - name: Build sdist
+      run: python -m build --sdist --outdir dist
+
+    - name: Publish to PyPI
       env:
         TWINE_USERNAME: __token__
         TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN_PRODUCTION }}

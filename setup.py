@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 import shutil
 import sys
 import sysconfig
@@ -7,8 +8,39 @@ import sysconfig
 from pathlib import Path
 from setuptools import setup, Extension
 from setuptools.command.build_ext import build_ext
-from setuptools.command.install import install
+from setuptools.command.sdist import sdist
 from subprocess import check_call, run
+
+TRACY_REPO = "https://github.com/wolfpld/tracy"
+TRACY_TAG = "v0.14.1"
+# A Tracy checkout at the repo root (fetched with scripts/vendor_tracy.sh,
+# or present in sdists - MANIFEST.in packages it) makes builds work without
+# git/network access.
+LOCAL_TRACY_DIR = "tracy"
+
+
+def read_version():
+	"""Single source of truth for the version is pyproject.toml."""
+	text = Path(__file__).parent.joinpath("pyproject.toml").read_text(encoding="utf-8")
+	return re.search(r'^version\s*=\s*"([^"]+)"', text, re.M).group(1)
+
+
+def ensure_local_tracy():
+	"""Clone Tracy into LOCAL_TRACY_DIR (shallow, pinned tag) if absent."""
+	if os.path.exists(os.path.join(LOCAL_TRACY_DIR, "CMakeLists.txt")):
+		return LOCAL_TRACY_DIR
+	print(f"Cloning Tracy {TRACY_TAG} into ./{LOCAL_TRACY_DIR} ...")
+	check_call(["git", "clone", "--depth", "1", "--branch", TRACY_TAG, TRACY_REPO, LOCAL_TRACY_DIR])
+	return LOCAL_TRACY_DIR
+
+
+class VendoredSdist(sdist):
+	def run(self):
+		# An sdist must carry the full Tracy client sources so that
+		# `pip install <sdist>` never needs git or network access.
+		ensure_local_tracy()
+		super().run()
+
 
 class CMakeBuildExt(build_ext):
 	def run(self):
@@ -31,17 +63,15 @@ class CMakeBuildExt(build_ext):
 
 		os.makedirs(self.build_temp, exist_ok=True)
 
-		# Change directory to the location where Tracy should be cloned
-		os.chdir(self.build_temp)
-
-		if not os.path.exists("tracy"):
-			# Clone Tracy repository using Git
-			check_call(['git', 'clone', 'https://github.com/wolfpld/tracy'])
-
-		# Change directory to Tracy repository
-		os.chdir('tracy')
-
-		run(['git', 'checkout', 'v0.14.1'])
+		if os.path.exists(os.path.join(cwd, LOCAL_TRACY_DIR, "CMakeLists.txt")):
+			tracy_dir = os.path.join(cwd, LOCAL_TRACY_DIR)
+			print(f"Using vendored Tracy source: {tracy_dir}")
+		else:
+			# Clone Tracy repository using Git (shallow, pinned tag).
+			tracy_dir = os.path.join(self.build_temp, 'tracy')
+			if not os.path.exists(tracy_dir):
+				check_call(['git', 'clone', '--depth', '1', '--branch', TRACY_TAG,
+							TRACY_REPO, tracy_dir])
 
 		# Run cmake so that it generates shared libraries
 		# Compile with flags -fPIC -Wl and --no-undefined
@@ -57,16 +87,28 @@ class CMakeBuildExt(build_ext):
 
 		build_type = "Debug" if self.debug else "Release"
 
-		check_call(['cmake', '.', f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_BUILD_TYPE={build_type}', '-DTRACY_STATIC=ON', '-DTRACY_ENABLE=ON'])
+		tracy_build_dir = os.path.join(self.build_temp, 'tracy-build')
+		cache_file = os.path.join(tracy_build_dir, 'CMakeCache.txt')
+		if os.path.exists(cache_file):
+			# A cache generated from a different Tracy source directory
+			# (e.g. an sdist/wheel build vs. a vendored checkout) makes
+			# cmake refuse to configure - start fresh in that case.
+			with open(cache_file, encoding="utf-8", errors="ignore") as f:
+				if f"SOURCE_DIR:INTERNAL={os.path.abspath(tracy_dir)}" not in f.read():
+					print("Removing stale Tracy build cache...")
+					shutil.rmtree(tracy_build_dir, ignore_errors=True)
+
+		check_call(['cmake', '-S', tracy_dir, '-B', tracy_build_dir,
+					f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_BUILD_TYPE={build_type}',
+					'-DTRACY_STATIC=ON', '-DTRACY_ENABLE=ON'])
 
 		# # Run make to build Tracy
-		check_call(['cmake', '--build', '.', '--config', build_type])
+		check_call(['cmake', '--build', tracy_build_dir, '--config', build_type])
 
-		self.include_dirs.append(os.path.join(cwd, self.build_temp, 'tracy', 'public', 'tracy'))
+		self.include_dirs.append(os.path.join(tracy_dir, 'public', 'tracy'))
 
 		if os.name == 'nt':
-			print("Searching in ", Path.cwd().absolute())
-			tracy_lib_path = glob.glob(f"**/TracyClient.lib", recursive=True)
+			tracy_lib_path = glob.glob(os.path.join(self.build_temp, 'tracy-build', '**', 'TracyClient.lib'), recursive=True)
 			tracy_lib_path = [x for x in tracy_lib_path if build_type.lower() in str(x).lower()]
 
 			print(tracy_lib_path)
@@ -78,18 +120,9 @@ class CMakeBuildExt(build_ext):
 
 			self.library_dirs.append(str(tracy_lib_dir))
 		else:
-			self.library_dirs.append(os.path.join(cwd, self.build_temp, 'tracy'))
+			self.library_dirs.append(tracy_build_dir)
 
 		print("Building capture module...")
-
-		# if os.name == "nt":
-		# 	check_call(["cmd", "/C", "vcpkg\\install_vcpkg_dependencies.bat"])
-		# 	check_call(["MSBuild.exe", "./capture/build/win32/capture.sln", "-p:Configuration=Release"])
-		# elif os.name == "posix":
-		# 	print("TODO: Build capture module for Linux")
-
-		# Change directory back to the python package
-		os.chdir(cwd)
 
 		if os.name == 'nt':
 			extra_compile_args = ["/std:c++20"]
@@ -141,9 +174,10 @@ extension = Extension(
 )
 
 setup(name = 'pytracy',
-	version = '0.0.2',
+	version = read_version(),
 	cmdclass={
 	'build_ext': CMakeBuildExt,
+	'sdist': VendoredSdist,
 	},
 	ext_modules=[extension],
 	packages=[],

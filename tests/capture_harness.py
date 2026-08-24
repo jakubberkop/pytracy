@@ -26,8 +26,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
 
-CAPTURE_BIN = Path(os.environ.get("TRACY_CAPTURE_BIN", REPO_ROOT / "build/tools/capture/tracy-capture-daemon"))
-CSVEXPORT_BIN = Path(os.environ.get("TRACY_CSVEXPORT_BIN", REPO_ROOT / "build/tools/csvexport/tracy-csvexport"))
+def _tool_path(env_var: str, default: Path) -> Path:
+	"""Tool path from env override or default location, tolerating the
+	Windows ``.exe`` suffix."""
+	path = Path(os.environ.get(env_var, default))
+	if not path.exists() and path.suffix == "" and path.with_suffix(".exe").exists():
+		return path.with_suffix(".exe")
+	return path
+
+
+CAPTURE_BIN = _tool_path("TRACY_CAPTURE_BIN", REPO_ROOT / "build/tools/capture/tracy-capture-daemon")
+CSVEXPORT_BIN = _tool_path("TRACY_CSVEXPORT_BIN", REPO_ROOT / "build/tools/csvexport/tracy-csvexport")
 
 # How long the harness waits for the daemon to persist a trace after the
 # client disconnects, and how long scenarios stay alive to let the Tracy
