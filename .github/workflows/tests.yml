@@ -30,7 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14"]
+        # Mirrors the full support matrix (README): 3.11 - 3.15 incl.
+        # free-threaded builds. 3.16 is covered automatically on the wheel
+        # side once pre-releases become available (cibuildwheel).
+        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
 
     steps:
     - uses: actions/checkout@v4.2.2
@@ -111,7 +114,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.13t"]
+        # Same full matrix as the Windows wheel build in python-publish.yml.
+        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
 
     steps:
     - uses: actions/checkout@v4.2.2
