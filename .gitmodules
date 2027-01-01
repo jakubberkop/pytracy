@@ -1,4 +1,8 @@
 [submodule "pybind11"]
-	path = pybind11
+	path = 3rdparty/pybind11
 	url = https://github.com/pybind/pybind11.git
-	branch = stable
+[submodule "tracy"]
+	path = 3rdparty/tracy
+	url = https://github.com/wolfpld/tracy
+	shallow = true
+	ignore = untracked

@@ -1,14 +1,13 @@
 # Extension sources: setup.py only declares the .cpp, so the headers it
 # includes must be added explicitly.
-include src/robin_hood.h
 include src/utility.h
-# pybind11 is a submodule; sdists carry the headers it needs.
-graft pybind11/include
 
-# Vendored Tracy client sources (scripts/vendor_tracy.sh). Included in
-# sdists so `pip install <sdist>.tar.gz` never needs git or network.
-include tracy/CMakeLists.txt
-include tracy/Config.cmake.in
-include tracy/LICENSE
-recursive-include tracy/cmake *.cmake *.patch
-recursive-include tracy/public *
+# The parts of the submodules needed to build, so that installing from a source
+# distribution needs neither git nor network access.
+graft 3rdparty/pybind11/include
+include 3rdparty/pybind11/LICENSE
+include 3rdparty/tracy/CMakeLists.txt
+include 3rdparty/tracy/Config.cmake.in
+include 3rdparty/tracy/LICENSE
+recursive-include 3rdparty/tracy/cmake *.cmake *.patch
+recursive-include 3rdparty/tracy/public *
