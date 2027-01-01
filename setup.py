@@ -1,5 +1,6 @@
 import glob
 import os
+import platform
 import re
 import shutil
 import sys
@@ -8,7 +9,7 @@ import sysconfig
 from pathlib import Path
 from setuptools import setup, Extension
 from setuptools.command.build_ext import build_ext
-from subprocess import check_call
+from subprocess import check_call, run, DEVNULL
 
 # Both are git submodules, pinned to the versions pytracy is tested with.
 # Source distributions carry the parts they need (see MANIFEST.in).
@@ -20,6 +21,12 @@ def read_version():
 	"""Single source of truth for the version is pyproject.toml."""
 	text = Path(__file__).parent.joinpath("pyproject.toml").read_text(encoding="utf-8")
 	return re.search(r'^version\s*=\s*"([^"]+)"', text, re.M).group(1)
+
+
+def compiler_accepts(flag):
+	compiler = os.getenv("CXX") or "c++"
+	command = [*compiler.split(), flag, "-x", "c++", "-fsyntax-only", "-"]
+	return run(command, input=b"", stdout=DEVNULL, stderr=DEVNULL).returncode == 0
 
 
 class CMakeBuildExt(build_ext):
@@ -39,8 +46,19 @@ class CMakeBuildExt(build_ext):
 
 		print("Building Tracy...")
 
+		tls_flags = []
 		if os.name == "posix":
 			cxx_flags = "-fPIC"
+			# Each event reads thread local data several times, which by default
+			# costs a __tls_get_addr call every time. initial-exec makes it a
+			# plain memory read. It needs space in the static TLS block, which
+			# Tracy's allocator already requires of this library on glibc.
+			# Elsewhere, TLS descriptors at least make the call cheaper.
+			if platform.libc_ver()[0] == "glibc":
+				tls_flags = ["-ftls-model=initial-exec"]
+			elif compiler_accepts("-mtls-dialect=gnu2"):
+				tls_flags = ["-mtls-dialect=gnu2"]
+			cxx_flags = " ".join([cxx_flags, *tls_flags])
 			if "musl" in (sysconfig.get_config_var("HOST_GNU_TYPE") or ""):
 				# musl cannot dlopen() a library that uses initial-exec TLS,
 				# which Tracy's allocator requests. Blank out the attribute.
@@ -68,6 +86,9 @@ class CMakeBuildExt(build_ext):
 		check_call(['cmake', '-S', tracy_dir, '-B', tracy_build_dir,
 					f'-DCMAKE_CXX_FLAGS={cxx_flags}', f'-DCMAKE_BUILD_TYPE={build_type}',
 					'-DTRACY_STATIC=ON', '-DTRACY_ENABLE=ON',
+					# Skips a second event per zone that only checks that zones
+					# are matched, which pytracy's own zone stack guarantees.
+					'-DTRACY_NO_VERIFY=ON',
 					# Spelled out so a cached value from an earlier build is reset.
 					'-DTRACY_ONLY_LOCALHOST=OFF', '-DTRACY_NO_BROADCAST=OFF',
 					# Extra Tracy options, e.g. "-DTRACY_ONLY_LOCALHOST=ON".
@@ -85,7 +106,7 @@ class CMakeBuildExt(build_ext):
 			extra_link_args = []
 		else:
 			self.library_dirs.append(tracy_build_dir)
-			extra_compile_args = ["-std=c++20", "-fvisibility=hidden"]
+			extra_compile_args = ["-std=c++20", "-fvisibility=hidden", *tls_flags]
 			extra_link_args = ["-Wno-undef", "-ldl", "-lm"]
 
 		print("Building capture module...")
