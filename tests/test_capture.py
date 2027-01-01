@@ -179,11 +179,52 @@ class CaptureGeneratorsAsync(_CaptureTestCase):
 		self.assertGreaterEqual(zones["coro_worker"].counts, 8)
 
 
+@REQUIRES_TOOLS
+class CaptureZoneBalance(_CaptureTestCase):
+	scenario = "sc_zone_balance.py"
+
+	def test_zones_survive_close_throw_cancel_and_reenable(self):
+		session = self.runScenario()
+		session.require_success()
+		zones = session.zones()
+
+		pause_ns = 0.1e9
+		for name in ("after_close", "after_throw", "after_break", "after_cancel"):
+			self.assertGreaterEqual(zones[name].total_ns, pause_ns, f"{name} was closed too early")
+
+		# Disabling closes the open zones, so the pause is not part of them;
+		# re-enabling opens them again.
+		self.assertEqual(zones["toggling"].counts, 2)
+		self.assertEqual(zones["inside_session"].counts, 1)
+		self.assertLess(zones["toggling"].total_ns, 3 * pause_ns)
+
+
+@REQUIRES_TOOLS
+class CaptureFilteringModes(_CaptureTestCase):
+	scenario = "sc_filtering_modes.py"
+
+	def test_folder_boundaries_module_names_and_user_flag(self):
+		session = self.runScenario()
+		session.require_success()
+		rows = session.zone_rows()
+		names = {row.name: row for row in rows}
+
+		# Filtering "app" must not filter its sibling "app2".
+		self.assertNotIn("in_app", names)
+		self.assertIn("in_app2", names)
+		# Installed packages and the user's own code can be told apart.
+		self.assertIn("in_package", names)
+		self.assertNotIn("after_ignoring_user", names)
+		self.assertEqual(names["filtered_then_traced"].counts, 3)
+		self.assertEqual(names["traced_then_filtered"].counts, 3)
+
+
 OLD_API_PYTHON = os.environ.get("PYTRACY_OLD_API_PYTHON")
 
 EQUIVALENCE_SCENARIOS = [
     # (scenario, {zone name: expected call count})
     ("sc_control_flow.py", {"<module>": 1, "aaa": 10, "bbb": 10}),
+    ("sc_zone_balance.py", {"after_close": 1, "after_throw": 1, "inside_session": 1}),
     (
         "sc_external_libs.py",
         {
