@@ -10,7 +10,7 @@ account:
   numbers taken under contention are easy to spot.
 
 Usage:
-    python utils/perf_compare.py [iterations] [repeats]
+    python scripts/perf_compare.py [iterations] [repeats]
 
 Defaults: 20,000,000 iterations, 3 repeats.
 """
@@ -89,7 +89,7 @@ def cpu_model():
 
 
 def workload_loop(iterations):
-    # Mirrors utils/testPerf.py: two-level call chain, worst case for a
+    # A two-level call chain, worst case for a
     # profiler (every ns is bookkeeping).
     def b(i):
         pass
