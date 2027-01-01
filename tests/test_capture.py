@@ -270,6 +270,16 @@ class CaptureApiEquivalence(unittest.TestCase):
 				old_rows = self._zone_rows(scenario, OLD_API_PYTHON)
 				new_rows = self._zone_rows(scenario, None)  # current interpreter -> sys.monitoring
 
+				# numpy may be installed for only one of the two interpreters.
+				numpy_in_both = all(
+					any(zone.name.startswith("numpy_") for zone in rows) for rows in (old_rows, new_rows)
+				)
+				if not numpy_in_both:
+					old_rows, new_rows = (
+						[zone for zone in rows if not zone.name.startswith("numpy_")]
+						for rows in (old_rows, new_rows)
+					)
+
 				old_identity = sorted(
 					zone.identity() for zone in old_rows if zone.name not in PEP709_INLINED_FRAMES
 				)
