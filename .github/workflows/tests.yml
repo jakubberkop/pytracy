@@ -14,6 +14,7 @@ on:
       - master
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,27 +28,30 @@ jobs:
     name: Linux / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # 3.16 is still an alpha: report problems without failing the workflow.
+    continue-on-error: ${{ startsWith(matrix.python-version, '3.16') }}
     strategy:
       fail-fast: false
       matrix:
         # Mirrors the full support matrix (README): 3.11 - 3.15 incl.
-        # free-threaded builds. 3.16 is covered automatically on the wheel
-        # side once pre-releases become available (cibuildwheel).
-        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
+        # free-threaded builds, plus the 3.16 pre-releases.
+        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t", "3.16", "3.16t"]
 
     steps:
-    - uses: actions/checkout@v4.2.2
+    - uses: actions/checkout@v7
       with:
         submodules: true
 
     - name: Setup Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
         allow-prereleases: true
 
     - name: Install build dependencies
-      run: pip install setuptools wheel numpy
+      run: |
+        pip install "setuptools>=77" wheel
+        pip install --only-binary=:all: numpy || echo "No numpy wheel for this interpreter"
 
     - name: Build Tracy CLI tools
       run: scripts/build_tracy_tools.sh
@@ -60,7 +64,53 @@ jobs:
         PYTRACY_FLUSH_SLEEP: "5"
       run: |
         export PYTHONPATH="$PWD/extra"
-        python -m unittest tests.test_capture tests.test_threads tests.test_control_flow -v
+        python -m unittest tests.test_api tests.test_capture tests.test_threads tests.test_control_flow -v
+
+  test-macos:
+    # Verification only - no macOS wheels are published. This exists to know
+    # whether pytracy actually works on macOS (it is currently unsupported),
+    # so the claim can be revisited with real evidence.
+    name: macOS / Python ${{ matrix.python-version }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    # macOS is unsupported, so its results are informational.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # Covers both profiler APIs (3.11 legacy, 3.12+ monitoring),
+        # free-threading, and the newest supported interpreter.
+        python-version: ["3.11", "3.13", "3.13t", "3.15"]
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+
+    - name: Setup Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+        allow-prereleases: true
+
+    - name: Install build dependencies
+      run: pip install "setuptools>=77" wheel numpy
+
+    - name: Build Tracy CLI tools
+      shell: bash
+      run: scripts/build_tracy_tools.sh
+
+    - name: Build extension
+      shell: bash
+      run: python setup.py build_ext --inplace
+
+    - name: Run tests
+      shell: bash
+      env:
+        PYTRACY_FLUSH_SLEEP: "5"
+      run: |
+        export PYTHONPATH="$PWD/extra"
+        python -m unittest tests.test_api tests.test_capture tests.test_threads tests.test_control_flow -v
 
   equivalence-linux:
     # Gates on old-vs-new API zone identity: the legacy sys.setprofile build
@@ -70,26 +120,26 @@ jobs:
     timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@v4.2.2
+    - uses: actions/checkout@v7
       with:
         submodules: true
 
     - name: Setup Python 3.11 (legacy API)
       id: py311
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.11"
 
     - name: Setup Python 3.13 (monitoring API)
       id: py313
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.13"
 
     - name: Install build dependencies
       run: |
-        "${{ steps.py311.outputs.python-path }}" -m pip install setuptools wheel numpy
-        "${{ steps.py313.outputs.python-path }}" -m pip install setuptools wheel numpy
+        "${{ steps.py311.outputs.python-path }}" -m pip install "setuptools>=77" wheel numpy
+        "${{ steps.py313.outputs.python-path }}" -m pip install "setuptools>=77" wheel numpy
 
     - name: Build Tracy CLI tools
       run: scripts/build_tracy_tools.sh
@@ -118,18 +168,18 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
 
     steps:
-    - uses: actions/checkout@v4.2.2
+    - uses: actions/checkout@v7
       with:
         submodules: true
 
     - name: Setup Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
         allow-prereleases: true
 
     - name: Install build dependencies
-      run: pip install setuptools wheel numpy
+      run: pip install "setuptools>=77" wheel numpy
 
     - name: Build Tracy CLI tools
       shell: bash
@@ -144,4 +194,4 @@ jobs:
         PYTRACY_FLUSH_SLEEP: "5"
       run: |
         export PYTHONPATH="$PWD/extra"
-        python -m unittest tests.test_capture tests.test_threads tests.test_control_flow -v
+        python -m unittest tests.test_api tests.test_capture tests.test_threads tests.test_control_flow -v
