@@ -102,6 +102,10 @@ jobs:
 
     - name: Build extension
       shell: bash
+      env:
+        # The capture tool finds the traced process by a UDP broadcast, which
+        # does not seem to arrive on the macOS runners. Keep it on loopback.
+        PYTRACY_CMAKE_ARGS: -DTRACY_ONLY_LOCALHOST=ON
       run: python setup.py build_ext --inplace
 
     - name: Run tests
