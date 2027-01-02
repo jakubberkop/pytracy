@@ -81,6 +81,10 @@ class CMakeBuildExt(build_ext):
 					print("Removing stale Tracy build cache...")
 					shutil.rmtree(tracy_build_dir, ignore_errors=True)
 
+		# Extra compiler flags for the Tracy client, for the settings it only
+		# takes as macros, e.g. -DTRACY_CLIENT_ADDRESS.
+		cxx_flags = f"{cxx_flags} {os.getenv('PYTRACY_CXX_FLAGS', '')}".strip()
+
 		# TRACY_ENABLE defaults to OFF since Tracy 0.13, which would build a
 		# library that does nothing.
 		check_call(['cmake', '-S', tracy_dir, '-B', tracy_build_dir,

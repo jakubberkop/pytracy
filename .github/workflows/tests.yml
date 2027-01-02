@@ -104,17 +104,24 @@ jobs:
       shell: bash
       env:
         # The capture tool finds the traced process by a UDP broadcast, which
-        # does not seem to arrive on the macOS runners. Keep it on loopback.
-        PYTRACY_CMAKE_ARGS: -DTRACY_ONLY_LOCALHOST=ON
+        # does not arrive on the macOS runners. Send it straight to loopback.
+        PYTRACY_CXX_FLAGS: >-
+          '-DTRACY_CLIENT_ADDRESS="127.0.0.1"'
       run: python setup.py build_ext --inplace
 
     - name: Run tests
       shell: bash
       env:
         PYTRACY_FLUSH_SLEEP: "5"
+        PYTRACY_HARNESS_DEBUG: "1"
       run: |
         export PYTHONPATH="$PWD/extra"
         python -m unittest tests.test_api tests.test_capture tests.test_threads tests.test_control_flow -v
+
+    - name: Show capture daemon logs
+      if: failure()
+      shell: bash
+      run: tail -n 20 build/test_captures/*/daemon.log
 
   equivalence-linux:
     # Gates on old-vs-new API zone identity: the legacy sys.setprofile build
