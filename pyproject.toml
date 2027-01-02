@@ -42,8 +42,13 @@ where = ["extra"]
 # 3.16 is built while it is in pre-release. Free-threaded 3.14+ is built by
 # default.
 enable = ["cpython-prerelease"]
-# Windows and Linux on x86-64 only; macOS is built from source.
-skip = ["*-win32", "*_i686", "*-win_arm64", "*aarch64", "*ppc64le", "*s390x", "*armv7l", "*riscv64", "*macosx*"]
+# Windows and Linux on x86-64, macOS on Apple silicon and Intel.
+skip = ["*-win32", "*_i686", "*-win_arm64", "*aarch64", "*ppc64le", "*s390x", "*armv7l", "*riscv64"]
 # Run against the installed wheel, outside the source tree.
 test-sources = ["tests"]
 test-command = "python -m unittest tests.test_api -v"
+
+[tool.cibuildwheel.macos]
+# The Intel wheels are cross compiled, and tested under Rosetta.
+archs = ["arm64", "x86_64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
