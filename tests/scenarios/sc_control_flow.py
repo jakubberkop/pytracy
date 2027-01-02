@@ -1,5 +1,5 @@
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -9,6 +9,7 @@ def aaa(i):
 	bbb(i)
 
 def bbb(i):
+	sum(WORK)
 	pass
 
 if __name__ == "__main__":

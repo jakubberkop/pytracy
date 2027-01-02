@@ -1,1226 +1,796 @@
+// pytracy - sends Python function calls to the Tracy profiler as zones.
+//
+// Two interpreter hooks are used:
+//   * CPython 3.12+: sys.monitoring (PEP 669), which covers every thread.
+//   * CPython 3.11:  PyEval_SetProfile / threading.setprofile, which covers
+//                    the calling thread and threads started afterwards.
+//
+// The GIL is never released inside a hook. Doing so costs time, and taking it
+// back while the interpreter finalizes kills daemon threads in the middle of a
+// C++ frame, which aborts the process.
+
+#ifndef TRACY_ENABLE
 #define TRACY_ENABLE
-#include <TracyC.h>
-#include <Tracy.hpp>
-
-#include <shared_mutex>
-#include <deque>
-#include <utility>
-#include <vector>
-#include <string_view>
-#include <fstream>
-#include <iostream>
-
-#include "robin_hood.h"
-
-// #define PYTRACY_DEBUG
-// #define PYTRACY_PROFILE
-// #define PYTRACY_DEBUG_ALLOW_ALL
-
-typedef ___tracy_source_location_data TracySourceLocationData;
-
-#ifdef PYTRACY_PROFILE
-
-TracyCZoneCtx pytracy_zone_start(TracySourceLocationData* srcloc, int active)
-{
-	return{};
-}
-
-void pytracy_zone_end(TracyCZoneCtx ctx)
-{
-}
-
-#else
-
-#undef ZoneScoped
-#undef ZoneScopedN
-#define ZoneScoped do { } while (0);
-#define ZoneScopedN(name) do { } while (0);
-
-#undef TracySharedLockable
-#define TracySharedLockable(type, varname) type varname
-#undef SharedLockableBase
-#define SharedLockableBase(type) type
-
-TracyCZoneCtx pytracy_zone_start(TracySourceLocationData* srcloc, int active)
-{
-	return ___tracy_emit_zone_begin(srcloc, active);
-}
-
-void pytracy_zone_end(TracyCZoneCtx ctx)
-{
-	___tracy_emit_zone_end(ctx);
-}
-
 #endif
 
 #define PYBIND11_DETAILED_ERROR_MESSAGES 0
 #include <pybind11/pybind11.h>
 
-// Use the sys.monitoring API on Python 3.12+ (much lower overhead), and fall
-// back to sys.setprofile/threading.setprofile on older versions.
+#include <TracyC.h>
+#include <Tracy.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "utility.h"
+
 #if PY_VERSION_HEX >= 0x030C0000
-	#define PYTRACY_USE_SYS_PROFILING 1
+	#define PYTRACY_USE_SYS_MONITORING 1
 #else
-	#define PYTRACY_USE_SYS_PROFILING 0
+	#define PYTRACY_USE_SYS_MONITORING 0
 #endif
 
 namespace py = pybind11;
 
-#include "utility.h"
-
-struct ProcessedFunctionData
+namespace
 {
-	TracySourceLocationData tracy_source_location;
 
-	uint32_t line;
+// Everything Tracy needs to know about one code object. Records (and a strong
+// reference to their code object) live until the process exits: Tracy keeps
+// the pointers to the source location strings.
+struct FunctionData
+{
+	___tracy_source_location_data source_location{};
+
 	std::string file_name;
 	std::string func_name;
 	std::string full_qual_name;
 
-	// Caches the results of filtering, so that it doesn't have to be checked on every call
-	// It needs to be recalculated when the filtering mode changes (is_filtered_out_dirty == true)
-	std::atomic<bool> is_filtered_out_internal;
-	std::atomic<bool> is_filtered_out_dirty;
+	// Cached filtering decision: (filter generation << 1) | is_filtered_out.
+	// A single word, so a concurrent filter change cannot be lost.
+	std::atomic<uint64_t> filter_state{0};
 };
 
-struct PyTracyStackFrame
+struct Filters
 {
-	TracyCZoneCtx tracyCtx;
-	bool is_active;
-#ifdef PYTRACY_DEBUG
-	ProcessedFunctionData* func_data;
-#endif
+	// Directory categories, set by set_filtering_mode().
+	bool ignore_stdlib = true;
+	bool ignore_third_party = true;
+	bool ignore_user = false;
+
+	// set_filtered_out_folders() replaces the categories with this list.
+	bool use_custom_folders = false;
+	std::vector<std::string> custom_folders;             // as given
+	std::vector<std::string> normalized_custom_folders;  // for matching
 };
 
-struct ThreadData
+#if PYTRACY_USE_SYS_MONITORING
+constexpr size_t EVENT_COUNT = 6;
+#endif
+
+struct State
 {
-	std::deque<PyTracyStackFrame> tracy_stack = {};
-	uint64_t thread_id;
+	std::shared_mutex functions_mutex;
+	std::unordered_map<PyCodeObject*, std::unique_ptr<FunctionData>> functions;
 
-#ifdef PYTRACY_DEBUG
-	bool is_during_event = false;
-	std::ofstream file;
-#endif
-};
+	// Never held while running Python code.
+	std::shared_mutex filters_mutex;
+	Filters filters;
+	std::atomic<uint64_t> filter_generation{1};
+	std::vector<std::string> stdlib_folders;             // as reported to Python
+	std::vector<std::string> normalized_stdlib_folders;  // immutable after import
 
-#if PYTRACY_USE_SYS_PROFILING
+	// Serializes enable_tracing().
+	std::recursive_mutex control_mutex;
+	std::atomic<bool> enabled{false};
+	// Bumped on every enable and disable. Threads compare it with their own
+	// copy to discard zones that belong to an earlier tracing session.
+	std::atomic<uint64_t> session{1};
+
+#if PYTRACY_USE_SYS_MONITORING
+	PyObject* callbacks[EVENT_COUNT] = {}; // parallel to event_bindings
+	PyObject* disable = nullptr;           // sys.monitoring.DISABLE
 #else
-PyObject* on_trace_event_wrapper_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs);
+	PyObject* thread_bootstrap = nullptr;
 #endif
-
-enum class TracingMode
-{
-	Disabled = 0,
-	All = 2
 };
 
-struct PyTracyState;
-static void initialize_filtering(PyTracyState& state);
+// Intentionally leaked: hooks can run until the very end of the process.
+State* state = nullptr;
 
-int on_trace_event(PyObject* obj, PyFrameObject* frame, int what, PyObject *arg);
-
-static ThreadData* get_current_thread_data(PyFrameObject* frame, bool& just_initialized, bool seed_call_stack = true);
-static ThreadData* get_current_thread_data_impl(PyFrameObject* frame, bool& just_initialized, bool seed_call_stack);
-static TracySourceLocationData* get_source_index_from_code(PyCodeObject* code, bool& is_active);
-static ProcessedFunctionData* get_function_data(PyCodeObject* code);
-static bool update_should_be_filtered_out(ProcessedFunctionData* data);
-static void initialize_call_stack(PyFrameObject* frame, ThreadData* thread_data);
-
-static PyObject* on_enter_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs);
-static PyObject* on_exit_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs);
-static PyObject* on_empty_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs);
-
-static void set_tracing_internal(PyTracyState& state);
-
-static void print_stack(ThreadData& thread, std::string operation);
-
-struct PyTracyState
+struct Zone
 {
-	TracingMode tracing_mode = TracingMode::Disabled;
+	TracyCZoneCtx context;
+	PyCodeObject* code;
+};
 
-	// Filtering
-	// Guards filter_list: readers take it shared (the trace hook can read the
-	// list with the GIL released), writers exclusive. Leaf lock - never held
-	// while running Python code or acquiring other locks.
-	std::shared_mutex filter_list_mutex;
-	std::unordered_set<std::string> filter_list;
+struct ThreadState
+{
+	std::vector<Zone> zones;
+	uint64_t session = 0;
+	// Whether the frames that were already running when this thread was first
+	// seen have been turned into zones.
+	bool seeded = false;
+};
 
-	// Function data
-	robin_hood::unordered_map<PyCodeObject*, ProcessedFunctionData*> function_data;
-	TracySharedLockable(std::shared_mutex, function_data_mutex);
+thread_local ThreadState thread_state;
 
-	py::module os_module;
-	py::module sys_module;
-	py::module inspect_module;
+// Per-thread, direct mapped cache in front of State::functions, so that most
+// events need neither the lock nor a hash lookup. Entries never go stale:
+// records and their code objects live as long as the process.
+struct CacheEntry
+{
+	PyCodeObject* code;
+	FunctionData* data;
+};
+constexpr size_t CACHE_SIZE = 512;
+// On the heap: Tracy puts this library into static TLS, where space is scarce.
+thread_local std::unique_ptr<CacheEntry[]> function_cache;
 
-#if PYTRACY_USE_SYS_PROFILING
-	py::handle on_enter_wrapped;
-	py::handle on_exit_wrapped;
-	py::handle on_empty_wrapped;
-#else
-	py::module threading_module;
-	py::handle on_trace_event_wrapped;
-#endif
-
-	py::object inspect_currentframe;
-	py::object inspect_getmodule;
-
-
-#ifdef PYTRACY_DEBUG
-	std::ofstream global_stack_file{"global_stack.txt"};
-#endif
-
-	// This is intentionally leaked, as it has to be kept alive for the entire program lifetime
-	static PyTracyState* instance;
-	static std::atomic<bool> during_initialization;
-
-	static PyTracyState& the()
+void close_zones(ThreadState& thread)
+{
+	while (!thread.zones.empty())
 	{
-		assert(!during_initialization);
+		___tracy_emit_zone_end(thread.zones.back().context);
+		thread.zones.pop_back();
+	}
+}
 
-		if (!instance)
+ThreadState& current_thread()
+{
+	ThreadState& thread = thread_state;
+	const uint64_t session = state->session.load(std::memory_order_acquire);
+
+	if (thread.session != session) [[unlikely]]
+	{
+		close_zones(thread);
+		thread.seeded = false;
+		thread.session = session;
+	}
+
+	return thread;
+}
+
+std::string utf8_or_unknown(PyObject* text)
+{
+	if (text != nullptr)
+	{
+		Py_ssize_t size = 0;
+		if (const char* data = PyUnicode_AsUTF8AndSize(text, &size))
 		{
-			during_initialization = true;
-			instance = new PyTracyState{};
-			during_initialization = false;
+			return std::string(data, static_cast<size_t>(size));
 		}
-		return *instance;
-	}
-
-	PyTracyState()
-	{
-		// Initialization needs to happen after the Python interpreter has been initialized,
-		// and we hold the GIL
-		assert(PyGILState_Check());
-
-		os_module = py::module::import("os");
-		sys_module = py::module::import("sys");
-		inspect_module = py::module::import("inspect");
-		inspect_currentframe = inspect_module.attr("currentframe");
-		inspect_getmodule =  inspect_module.attr("getmodule");
-
-#if PYTRACY_USE_SYS_PROFILING
-
-		PyMethodDef* on_enter_wrapped_method = new PyMethodDef{
-			"on_enter_wrapped_method",
-			(PyCFunction)on_enter_c,
-			METH_FASTCALL,
-			nullptr
-		};
-
-		PyMethodDef* on_exit_wrapped_method = new PyMethodDef{
-			"on_exit_wrapped_method",
-			(PyCFunction)on_exit_c,
-			METH_FASTCALL,
-			nullptr
-		};
-
-		PyMethodDef* on_empty_wrapped_method = new PyMethodDef{
-			"on_empty_wrapped_method",
-			(PyCFunction)on_empty_c,
-			METH_FASTCALL,
-			nullptr
-		};
-		
-		on_enter_wrapped = py::handle(PyCFunction_New(on_enter_wrapped_method, nullptr));
-		on_enter_wrapped.inc_ref();
-
-		on_exit_wrapped = py::handle(PyCFunction_New(on_exit_wrapped_method, nullptr));
-		on_exit_wrapped.inc_ref();
-
-		on_empty_wrapped = py::handle(PyCFunction_New(on_empty_wrapped_method, nullptr));
-		on_empty_wrapped.inc_ref();
-		
-
-#else
-		threading_module = py::module::import("threading");
-
-		PyMethodDef* on_trace_event_wrapper_method = new PyMethodDef{
-			"on_trace_event_wrapper",
-			(PyCFunction)on_trace_event_wrapper_c,
-			METH_FASTCALL,
-			nullptr
-		};
-
-		on_trace_event_wrapped = py::handle(PyCFunction_New(on_trace_event_wrapper_method, nullptr));
-		on_trace_event_wrapped.inc_ref();
-#endif
-
-		initialize_filtering(*this);
-	}
-
-};
-
-PyTracyState* PyTracyState::instance = nullptr;
-std::atomic<bool> PyTracyState::during_initialization = false;
-
-PyObject* on_enter_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
-{
-	PyCodeObject* code = (PyCodeObject*)args[0];
-
-	assert(nargs == 4);
-
-	ProcessedFunctionData* data = get_function_data((PyCodeObject*)code);
-
-	bool just_initialized;
-	ThreadData* thread_data = get_current_thread_data(nullptr, just_initialized);
-
-	bool is_active = !update_should_be_filtered_out(data);
-	TracySourceLocationData* source_index = &data->tracy_source_location;
-
-
-	// If we are just initializing the stack, we don't want to push the current frame.
-	// This leads to a duplicate entry in the stack
-	if (!just_initialized)
-	{
-		TracyCZoneCtx ctx = pytracy_zone_start(source_index, is_active);
-#ifdef PYTRACY_DEBUG
-		thread_data->tracy_stack.push_back({ctx, is_active, data});
-#else
-		thread_data->tracy_stack.push_back({ctx, is_active});
-#endif
-	}
-
-#ifdef PYTRACY_DEBUG
-	thread_data->is_during_event = false;
-	print_stack(*thread_data, "After push");
-#endif
-
-	Py_INCREF(Py_None);
-	Py_RETURN_NONE;
-}
-
-py::none enable_tracing(bool enable);
-
-PyObject* on_exit_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
-{
-	bool _;
-	// A return event must never seed a fresh thread's stack: the ancestors'
-	// zones were opened before tracing started, and pushing them now would
-	// leave permanently-open phantom zones in the trace.
-	ThreadData* thread_data = get_current_thread_data(nullptr, _, /*seed_call_stack=*/false);
-
-#ifdef PYTRACY_DEBUG
-	assert(!thread_data->is_during_event);
-	thread_data->is_during_event = true;
-	print_stack(*thread_data, "Befor pop");
-#endif
-
-	if (thread_data->tracy_stack.size() == 0)
-	{
-		// Stray return event (see the note in on_trace_event). Ignore it -
-		// popping an empty stack is out-of-bounds, and disabling tracing for
-		// everyone because of one unbalanced event is worse.
-		Py_INCREF(Py_None);
-		Py_RETURN_NONE;
-	}
-
-	const auto stack_data = thread_data->tracy_stack.back();
-	thread_data->tracy_stack.pop_back();
-	pytracy_zone_end(stack_data.tracyCtx);
-
-#ifdef PYTRACY_DEBUG
-	print_stack(*thread_data, "After pop");
-	thread_data->is_during_event = false;
-#endif
-
-	Py_INCREF(Py_None);
-	Py_RETURN_NONE;
-}
-
-PyObject* on_empty_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
-{
-	Py_RETURN_NONE;
-}
-
-#ifdef PYTRACY_DEBUG
-
-void _print_stack(ThreadData& thread, std::string operation, std::ostream& file)
-{
-	file << "T:" << thread.thread_id << " Q: " << thread.tracy_stack.size() << " " << operation << "\n";
-	for (auto& frame : thread.tracy_stack)
-	{
-		file << frame.func_data->full_qual_name << "\n";
-	}
-
-	file << std::flush;
-}
-
-static void print_stack(ThreadData& thread, std::string operation)
-{
-	PyTracyState& state = PyTracyState::the();
-
-	_print_stack(thread, operation, thread.file);
-	_print_stack(thread, operation, state.global_stack_file);
-	_print_stack(thread, operation, std::cout);
-}
-#endif
-
-py::list internal_get_stdlib_paths(PyTracyState& state)
-{
-	py::module os_module = state.os_module;
-	py::module sys_module = state.sys_module;
-	py::module inspect_module = state.inspect_module;
-
-	py::function dirname_func = os_module.attr("path").attr("dirname");
-	py::function getsourcefile_func = inspect_module.attr("getsourcefile");
-
-	py::str os_module_dir = dirname_func(getsourcefile_func(os_module));
-
-	py::list result;
-	result.append(os_module_dir);
-
-	return result;
-}
-
-py::list get_stdlib_paths()
-{
-	PyTracyState& state = PyTracyState::the();
-	return internal_get_stdlib_paths(state);
-}
-
-py::list internal_get_libraries_paths(PyTracyState& state)
-{
-	py::module os_module = state.os_module;
-	py::module sys_module = state.sys_module;
-	py::list paths = sys_module.attr("path");
-
-	py::list stdlib_paths = internal_get_stdlib_paths(state);
-	py::list result;
-
-	// Directories of the entry script and of the current working directory:
-	// those hold the user's own code, never third-party libraries. They can
-	// appear past index 0 (e.g. via PYTHONPATH entries or when something
-	// prepends to sys.path before importing pytracy) and must not be
-	// filtered out, or every zone in the user's code would be disabled.
-	std::vector<std::pair<py::object, py::object>> user_dirs;
-	try {
-		py::function dirname = os_module.attr("path").attr("dirname");
-		py::function abspath = os_module.attr("path").attr("abspath");
-
-		py::object argv0 = sys_module.attr("argv")[py::int_(0)];
-		if (!argv0.is_none())
-		{
-			std::string argv0_str = argv0.cast<std::string>();
-			if (argv0_str.find("/") != std::string::npos)
-			{
-				py::object script_dir = dirname(argv0);
-				user_dirs.emplace_back(script_dir, abspath(script_dir));
-			}
-		}
-
-		py::object cwd = os_module.attr("getcwd")();
-		user_dirs.emplace_back(cwd, cwd); // getcwd() already is absolute.
-	} catch (...) {
-		// Best effort only; fall through without the user dir hints.
 		PyErr_Clear();
 	}
+	return "<unknown>";
+}
 
-	for (size_t i = 1; i < paths.size(); i++)
+// The __name__ of the module whose globals the frame runs in, or "".
+std::string module_name_of(PyFrameObject* frame)
+{
+	std::string result;
+
+	PyObject* globals = PyFrame_GetGlobals(frame);
+	if (globals == nullptr)
 	{
-		py::object entry = paths[i];
-
-		std::string entry_str;
-		try {
-			entry_str = entry.cast<std::string>();
-		} catch (...) {
-			PyErr_Clear();
-			continue; // Non-string path entry; ignore.
-		}
-
-		// Empty or relative entries ('' shows up for `python -c`) must never
-		// become filters: an empty prefix matches EVERY path, which would
-		// silently disable profiling entirely.
-		if (entry_str.empty())
-		{
-			continue;
-		}
-
-#if defined(_WIN32)
-		bool is_absolute = entry_str.size() >= 2 && (entry_str[1] == ':' || (entry_str[0] == '\\' && entry_str[1] == '\\'));
-#else
-		bool is_absolute = entry_str[0] == '/';
-#endif
-		if (!is_absolute)
-		{
-			continue;
-		}
-
-		if (stdlib_paths.contains(entry))
-		{
-			continue;
-		}
-
-		bool is_user_dir = false;
-		for (const auto& [raw, abs] : user_dirs)
-		{
-			if (entry.equal(raw) || entry.equal(abs))
-			{
-				is_user_dir = true;
-				break;
-			}
-		}
-		if (is_user_dir)
-		{
-			continue;
-		}
-
-		result.append(entry);
+		PyErr_Clear();
+		return result;
 	}
 
+	PyObject* name = nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+	if (PyDict_GetItemStringRef(globals, "__name__", &name) < 0)
+	{
+		PyErr_Clear();
+	}
+#else
+	name = PyDict_GetItemString(globals, "__name__");
+	Py_XINCREF(name);
+#endif
+
+	if (name != nullptr && PyUnicode_Check(name))
+	{
+		result = utf8_or_unknown(name);
+	}
+
+	Py_XDECREF(name);
+	Py_DECREF(globals);
 	return result;
 }
 
-py::list get_libraries_paths()
+bool is_filtered_out(const std::string& file_name)
 {
-	PyTracyState& state = PyTracyState::the();
-	return internal_get_libraries_paths(state);
-}
-
-void mark_function_is_filtered_out_dirty(PyTracyState& state)
-{
-	ZoneScoped;
-
-	py::gil_scoped_release release;
-
-	// Shared lock: the flags themselves are atomics, but iteration must not
-	// race with get_function_data inserting into the map.
-	SharedLock lock(state.function_data_mutex);
-
-	for (auto& [_, data] : state.function_data)
+	// Caller holds filters_mutex.
+	// "<string>", "<frozen os>" and friends are not source files.
+	if (file_name.empty() || file_name[0] == '<')
 	{
-		data->is_filtered_out_dirty = true;
+		return true;
 	}
+
+	const Filters& filters = state->filters;
+	const std::string path = normalize_path(file_name);
+
+	if (filters.use_custom_folders)
+	{
+		return is_in_any_folder(path, filters.normalized_custom_folders);
+	}
+
+	// Checked first: site-packages usually lives inside the stdlib directory.
+	if (is_third_party_path(path))
+	{
+		return filters.ignore_third_party;
+	}
+
+	if (is_in_any_folder(path, state->normalized_stdlib_folders))
+	{
+		return filters.ignore_stdlib;
+	}
+
+	return filters.ignore_user;
 }
 
-void internal_set_filtering_mode(bool stdlib, bool third_party, bool user, PyTracyState& state)
+bool is_active(FunctionData& data)
 {
-	std::unordered_set<std::string> new_filter_list;
-
-	// Resolve the paths BEFORE taking the lock: querying them runs Python
-	// code, which can fire reentrant trace events that read the same lock.
-	if (stdlib)
+	const uint64_t cached = data.filter_state.load(std::memory_order_relaxed);
+	if ((cached >> 1) == state->filter_generation.load(std::memory_order_acquire)) [[likely]]
 	{
-		for (const auto& path : internal_get_stdlib_paths(state))
+		return (cached & 1) == 0;
+	}
+
+	std::shared_lock lock(state->filters_mutex);
+	const uint64_t generation = state->filter_generation.load(std::memory_order_acquire);
+	const bool filtered = is_filtered_out(data.file_name);
+	data.filter_state.store((generation << 1) | (filtered ? 1 : 0), std::memory_order_relaxed);
+	return !filtered;
+}
+
+// `frame` is the frame executing `code`, or nullptr for the current one.
+FunctionData& find_or_create_function_data(PyCodeObject* code, PyFrameObject* frame)
+{
+	{
+		std::shared_lock lock(state->functions_mutex);
+		auto it = state->functions.find(code);
+		if (it != state->functions.end()) [[likely]]
 		{
-			new_filter_list.insert(path.cast<std::string>());
-		}
-	}
-
-	if (third_party)
-	{
-		for (const auto& path : internal_get_libraries_paths(state))
-		{
-			new_filter_list.insert(path.cast<std::string>());
-		}
-	}
-
-	{
-		ExclusiveLock lock(state.filter_list_mutex);
-		state.filter_list = std::move(new_filter_list);
-	}
-
-	mark_function_is_filtered_out_dirty(state);
-}
-
-// def set_filtering_mode(stdlib: bool, third_party: bool, user: bool) -> None: ...
-py::none set_filtering_mode(bool stdlib, bool third_party, bool user)
-{
-	PyTracyState& state = PyTracyState::the();
-	internal_set_filtering_mode(stdlib, third_party, user, state);
-	return py::none();
-}
-
-static void initialize_filtering(PyTracyState& state)
-{
-	internal_set_filtering_mode(true, true, false, state);
-}
-
-// Thread data is tracked ONLY via this thread_local pointer: its lifetime is
-// exactly the OS thread's lifetime, so a recycled pthread id can never alias
-// a dead thread's stack (the old global id-keyed map could, which made the
-// hook pop zones that were never pushed and crash on an empty deque).
-//
-// NOTE: ThreadData is intentionally never freed - there is no safe hook to
-// invalidate TLS pointers in other threads without racing in-flight trace
-// events. Residual cost is ~100 bytes per thread ever profiled; the zone
-// stacks themselves are freed as soon as calls balance out. Valgrind runs
-// suppress this known allocation (scripts/pytracy-valgrind.supp).
-static thread_local ThreadData* current_thread_data = nullptr;
-static ThreadData* get_current_thread_data(PyFrameObject* frame, bool& just_initialized, bool seed_call_stack)
-{
-	ZoneScoped;
-
-	if(current_thread_data)
-	{
-		just_initialized = false;
-		assert(current_thread_data->thread_id == PyThread_get_thread_ident());
-		return current_thread_data;
-	}
-
-	return get_current_thread_data_impl(frame, just_initialized, seed_call_stack);
-}
-
-static ThreadData* get_current_thread_data_impl(PyFrameObject* frame, bool& just_initialized, bool seed_call_stack)
-{
-	ZoneScoped;
-
-	ThreadData* thread_data = new ThreadData{};
-	thread_data->thread_id = PyThread_get_thread_ident();
-
-#ifdef PYTRACY_DEBUG
-	std::string file_name = "threads/" + std::to_string(thread_data->thread_id) + ".txt";
-	thread_data->file = std::ofstream{file_name};
-#endif
-
-	assert(thread_data);
-
-	// Publish BEFORE initializing: initialize_call_stack runs Python code
-	// (inspect.getmodule), which can fire reentrant trace events in this same
-	// thread. Those must find this thread's (still partially initialized)
-	// data, or they would recursively try to create it again.
-	current_thread_data = thread_data;
-	just_initialized = false;
-
-	if (seed_call_stack)
-	{
-#if PYTRACY_USE_SYS_PROFILING
-		if (!frame)
-		{
-			// sys.monitoring callbacks don't pass frames; fall back to the
-			// currently executing one so a freshly seen thread gets its
-			// ancestor stack seeded instead of dropping its first zone.
-			assert(PyGILState_Check());
-			frame = PyEval_GetFrame();
-		}
-#endif
-		if (frame)
-		{
-			py::gil_scoped_acquire acquire;
-			initialize_call_stack(frame, thread_data);
+			return *it->second;
 		}
 	}
 
-	just_initialized = true;
+	auto data = std::make_unique<FunctionData>();
+	data->file_name = utf8_or_unknown(code->co_filename);
+	data->func_name = utf8_or_unknown(code->co_name);
+	data->full_qual_name = utf8_or_unknown(code->co_qualname);
 
-	return thread_data;
-}
-
-namespace std
-{
-	template<>
-	struct hash<std::pair<PyCodeObject*, PyFrameObject*>>
+	if (frame == nullptr)
 	{
-		size_t operator()(const std::pair<PyCodeObject*, PyFrameObject*>& pair) const
+		frame = PyEval_GetFrame(); // borrowed, may be null
+	}
+
+	if (frame != nullptr)
+	{
+		const std::string module_name = module_name_of(frame);
+		if (!module_name.empty())
 		{
-			return std::hash<void*>{}(pair.first) ^ std::hash<void*>{}(pair.second);
-		}
-	};
-}
-
-// Code can be PyCodeObject* or a callable PyObject*
-static ProcessedFunctionData* get_function_data(PyCodeObject* code)
-{
-	ZoneScoped;
-
-	PyTracyState& state = PyTracyState::the();
-
-	// Fast path: Check if data exists and is ready (most common case).
-	// Records are only inserted into the map once fully initialized,
-	// so anything found here can be returned directly.
-	{
-		std::shared_lock lock(state.function_data_mutex);
-		auto it = state.function_data.find(code);
-		if (it != state.function_data.end()) [[likely]] {
-			return it->second;
+			data->full_qual_name = module_name + "." + data->full_qual_name;
 		}
 	}
 
-	// Slow path: build the record completely before publishing it.
+	data->full_qual_name = replace_all(data->full_qual_name, ".", "::");
+
+	data->source_location.name = data->func_name.c_str();
+	data->source_location.function = data->full_qual_name.c_str();
+	data->source_location.file = data->file_name.c_str();
+	data->source_location.line = static_cast<uint32_t>(code->co_firstlineno);
+	data->source_location.color = 0;
+
+	std::unique_lock lock(state->functions_mutex);
+	auto [it, inserted] = state->functions.try_emplace(code, std::move(data));
+	if (inserted)
 	{
-		// May be called with or without the GIL held; acquiring is
-		// nesting-safe either way.
-		py::gil_scoped_acquire acquire;
+		Py_INCREF(code); // the pointer is the key, it must never be reused
+	}
+	return *it->second;
+}
 
-		assert(PyGILState_Check());
+FunctionData& get_function_data(PyCodeObject* code, PyFrameObject* frame)
+{
+	if (!function_cache) [[unlikely]]
+	{
+		function_cache = std::make_unique<CacheEntry[]>(CACHE_SIZE);
+	}
 
-		// This is done on purpose, as we need to keep code alive for the entire program lifetime
-		// This way we can be sure that the pointer is always valid
-		Py_INCREF(code);
+	// Code objects are at least 16 byte aligned; drop the constant bits.
+	CacheEntry& entry = function_cache[(reinterpret_cast<uintptr_t>(code) >> 4) % CACHE_SIZE];
+	if (entry.code != code) [[unlikely]]
+	{
+		entry.data = &find_or_create_function_data(code, frame);
+		entry.code = code;
+	}
+	return *entry.data;
+}
 
-		Py_ssize_t file_name_len = 0;
-		Py_ssize_t func_name_len = 0;
-		Py_ssize_t qual_name_len = 0;
+// Returns false, and opens nothing, if the code is filtered out.
+bool open_zone(ThreadState& thread, PyCodeObject* code, PyFrameObject* frame)
+{
+	FunctionData& data = get_function_data(code, frame);
+	if (!is_active(data))
+	{
+		return false;
+	}
 
-		// None of the co_* fields are guaranteed non-NULL, and
-		// PyUnicode_AsUTF8AndSize can fail; fall back to placeholders instead
-		// of dereferencing NULL (the strings below outlive `data`, which leaks
-		// by design, so the TracySourceLocationData pointers stay valid).
-		const char* file_name = "<unknown>";
-		const char* func_name = "<unknown>";
-		const char* qual_name = func_name;
+	thread.zones.push_back({___tracy_emit_zone_begin(&data.source_location, 1), code});
+	return true;
+}
 
-		if (code->co_filename != nullptr) {
-			if (const char* s = PyUnicode_AsUTF8AndSize(code->co_filename, &file_name_len)) {
-				file_name = s;
-			} else {
-				file_name_len = 0;
-				PyErr_Clear();
-			}
-		}
-		if (code->co_name != nullptr) {
-			if (const char* s = PyUnicode_AsUTF8AndSize(code->co_name, &func_name_len)) {
-				func_name = s;
-			} else {
-				func_name_len = 0;
-				PyErr_Clear();
-			}
-		}
-		PyObject* qual_name_obj =
-#if PY_VERSION_HEX >= 0x030B0000
-			code->co_qualname;
-#else
-			code->co_name; // co_qualname does not exist before Python 3.11
-#endif
-		if (qual_name_obj != nullptr) {
-			if (const char* s = PyUnicode_AsUTF8AndSize(qual_name_obj, &qual_name_len)) {
-				qual_name = s;
-			} else {
-				qual_name_len = 0;
-				PyErr_Clear();
-			}
-		}
+// Opens zones for `frame` and all its callers, outermost first. Iterative, as
+// the Python stack can be far deeper than the C stack allows recursing.
+void seed_zones(ThreadState& thread, PyFrameObject* frame)
+{
+	std::vector<PyFrameObject*> frames;
 
-		uint32_t line = code->co_firstlineno;
+	Py_INCREF(frame);
+	while (frame != nullptr)
+	{
+		frames.push_back(frame);
+		frame = PyFrame_GetBack(frame); // strong reference
+	}
 
-		std::string full_qual_name;
+	for (auto it = frames.rbegin(); it != frames.rend(); ++it)
+	{
+		PyCodeObject* code = PyFrame_GetCode(*it); // strong reference
+		open_zone(thread, code, *it);
+		Py_DECREF(code);
+		Py_DECREF(*it);
+	}
+}
 
-		// PyEval_GetFrame returns a borrowed reference and can be NULL (e.g.
-		// no current frame); only pass it on when there is one. It is used
-		// transiently here and never stored.
-		PyFrameObject* frame = PyEval_GetFrame();
+// A function started or resumed. `frame` is the frame executing it if the
+// caller has it at hand. Returns false if the code is filtered out.
+bool handle_enter(PyCodeObject* code, PyFrameObject* frame)
+{
+	ThreadState& thread = current_thread();
 
-		py::object module = py::none{};
+	if (!thread.seeded) [[unlikely]]
+	{
+		thread.seeded = true;
 
-		if (frame != nullptr) {
-			py::handle f_back = py::handle((PyObject*)frame);
-
-			try {
-				ZoneScopedN("inspect_getmodule");
-				module = state.inspect_getmodule(f_back);
-			} catch(...) {
-				// At shutdown, getmodule can throw an exception
-				PyErr_Clear();
-			}
-		}
-
-		if (module.is_none()) {
-			full_qual_name = std::string(qual_name, (size_t)qual_name_len);
-		} else {
-			try {
-				py::str module_name = module.attr("__name__");
-				full_qual_name = module_name.cast<std::string>() + "." + std::string(qual_name, (size_t)qual_name_len);
-			} catch(...) {
-				full_qual_name = std::string(qual_name, (size_t)qual_name_len);
-				PyErr_Clear();
-			}
-		}
-
-		full_qual_name = replace_all(full_qual_name, ".", "::");
-
-		std::string owned_file_name(file_name, file_name_len);
-		std::string owned_func_name(func_name, func_name_len);
-
-		bool is_filtered_out;
+		PyFrameObject* top = frame != nullptr ? frame : PyEval_GetFrame();
+		if (top != nullptr)
 		{
-			SharedLock filter_lock(state.filter_list_mutex);
-			is_filtered_out = !is_path_acceptable(std::string_view(owned_file_name), state.filter_list);
+			seed_zones(thread, top); // includes the frame being entered
+			return is_active(get_function_data(code, frame));
 		}
+	}
 
-		ProcessedFunctionData* data = new ProcessedFunctionData{};
-		data->line = line;
-		data->file_name = std::move(owned_file_name);
-		data->func_name = std::move(owned_func_name);
-		data->full_qual_name = std::move(full_qual_name);
-		data->is_filtered_out_internal = is_filtered_out;
-		data->is_filtered_out_dirty = false;
+	return open_zone(thread, code, frame);
+}
 
-		data->tracy_source_location = TracySourceLocationData{
-			.name = data->func_name.c_str(),
-			.function = data->full_qual_name.c_str(),
-			.file = data->file_name.c_str(),
-			.line = data->line,
-			.color = 0
-		};
+// A function returned, yielded or was unwound. Returns false if the code is
+// filtered out.
+bool handle_exit(PyCodeObject* code)
+{
+	ThreadState& thread = current_thread();
 
-		ProcessedFunctionData* result = data;
+	// Only close the zone this code opened: frames that were filtered out, or
+	// entered before tracing started, have none.
+	if (!thread.zones.empty() && thread.zones.back().code == code)
+	{
+		___tracy_emit_zone_end(thread.zones.back().context);
+		thread.zones.pop_back();
+		return true;
+	}
 
+	return is_active(get_function_data(code, nullptr));
+}
+
+#if PYTRACY_USE_SYS_MONITORING
+
+// All callbacks get the code object as args[0]. Returning
+// sys.monitoring.DISABLE stops the interpreter from calling back for that
+// place in that code at all, which makes filtered code nearly free. It stays
+// that way until restart_events(). PY_THROW and PY_UNWIND cannot be disabled.
+template <bool Enter, bool CanDisable>
+PyObject* monitoring_callback(PyObject*, PyObject* const* args, Py_ssize_t nargs)
+{
+	if (nargs >= 1 && PyCode_Check(args[0]) && state->enabled.load(std::memory_order_acquire))
+	{
+		PyCodeObject* code = reinterpret_cast<PyCodeObject*>(args[0]);
+		try
 		{
-			// Publish under the exclusive lock. If another thread won the
-			// race, its record is fully built too - discard ours (it was
-			// never handed out to anyone, so freeing it is safe).
-			ExclusiveLock lock(state.function_data_mutex);
-			auto emplaced = state.function_data.emplace(code, data);
-			if (!emplaced.second)
+			bool traced;
+			if constexpr (Enter)
 			{
-				delete data;
-				result = emplaced.first->second;
+				traced = handle_enter(code, nullptr);
+			}
+			else
+			{
+				traced = handle_exit(code);
+			}
+
+			if (CanDisable && !traced)
+			{
+				Py_INCREF(state->disable);
+				return state->disable;
 			}
 		}
+		catch (const std::exception& e)
+		{
+			PyErr_SetString(PyExc_RuntimeError, e.what());
+			return nullptr;
+		}
+	}
+	Py_RETURN_NONE;
+}
 
-		return result;
+template <bool Enter, bool CanDisable>
+PyMethodDef callback_method()
+{
+	auto* callback = monitoring_callback<Enter, CanDisable>;
+	return {"_monitoring_callback", reinterpret_cast<PyCFunction>(reinterpret_cast<void*>(callback)), METH_FASTCALL, nullptr};
+}
+
+struct EventBinding
+{
+	const char* event;
+	PyMethodDef method;
+};
+
+EventBinding event_bindings[] = {
+	{"PY_START", callback_method<true, true>()},
+	{"PY_RESUME", callback_method<true, true>()},
+	{"PY_THROW", callback_method<true, false>()},
+	{"PY_RETURN", callback_method<false, true>()},
+	{"PY_YIELD", callback_method<false, true>()},
+	{"PY_UNWIND", callback_method<false, false>()},
+};
+static_assert(std::size(event_bindings) == EVENT_COUNT);
+
+py::object sys_monitoring()
+{
+	return py::module_::import("sys").attr("monitoring");
+}
+
+// Registers the callbacks, or removes them. Returns the events they cover.
+py::object set_callbacks(const py::object& monitoring, const py::object& tool_id, bool install)
+{
+	py::object events = monitoring.attr("events");
+	py::object register_callback = monitoring.attr("register_callback");
+	py::object mask = py::int_(0);
+
+	for (size_t i = 0; i < EVENT_COUNT; ++i)
+	{
+		py::object event = events.attr(event_bindings[i].event);
+		register_callback(tool_id, event, py::handle(install ? state->callbacks[i] : Py_None));
+		mask = mask | event;
+	}
+
+	return mask;
+}
+
+void install_hooks()
+{
+	py::object monitoring = sys_monitoring();
+	py::object tool_id = monitoring.attr("PROFILER_ID");
+
+	py::object owner = monitoring.attr("get_tool")(tool_id);
+	if (!owner.is_none())
+	{
+		throw std::runtime_error(
+			"cannot enable tracing: the sys.monitoring profiler slot is already used by '"
+			+ py::str(owner).cast<std::string>() + "' (is another profiler such as cProfile active?)");
+	}
+	monitoring.attr("use_tool_id")(tool_id, "pytracy");
+
+	try
+	{
+		py::object mask = set_callbacks(monitoring, tool_id, true);
+
+		state->session.fetch_add(1, std::memory_order_acq_rel);
+		state->enabled.store(true, std::memory_order_release);
+
+		monitoring.attr("set_events")(tool_id, mask);
+		// Filters may have changed since locations were last disabled.
+		monitoring.attr("restart_events")();
+	}
+	catch (...)
+	{
+		state->enabled.store(false, std::memory_order_release);
+		monitoring.attr("free_tool_id")(tool_id);
+		throw;
 	}
 }
 
-static bool update_should_be_filtered_out(ProcessedFunctionData* data)
+void remove_hooks()
 {
-	ZoneScoped;
+	py::object monitoring = sys_monitoring();
+	py::object tool_id = monitoring.attr("PROFILER_ID");
 
-#ifdef PYTRACY_DEBUG_ALLOW_ALL
-	return false;
-#endif
+	monitoring.attr("set_events")(tool_id, 0);
+	set_callbacks(monitoring, tool_id, false);
+	// Otherwise the next tool to use this slot would miss what was disabled.
+	monitoring.attr("restart_events")();
+	monitoring.attr("free_tool_id")(tool_id);
+}
 
-	PyTracyState& state = PyTracyState::the();
+#else // !PYTRACY_USE_SYS_MONITORING
 
-	if (data->is_filtered_out_dirty.load()) [[likely]]
+int on_profile_event(PyObject*, PyFrameObject* frame, int what, PyObject*)
+{
+	if (!state->enabled.load(std::memory_order_acquire))
 	{
-		bool filtered;
-		{
-			SharedLock lock(state.filter_list_mutex);
-			filtered = !is_path_acceptable(data->file_name, state.filter_list);
-		}
-		data->is_filtered_out_internal = filtered;
-		data->is_filtered_out_dirty.store(false);
+		// Tracing was disabled from another thread: unhook this one.
+		current_thread();
+		PyEval_SetProfile(nullptr, nullptr);
+		return 0;
 	}
 
-	return data->is_filtered_out_internal;
-}
-
-static TracySourceLocationData* get_source_index_from_code(PyCodeObject* code, bool& is_active)
-{
-	ZoneScoped;
-	assert(!PyGILState_Check());
-
-	ProcessedFunctionData* data = get_function_data(code);
-	is_active = !update_should_be_filtered_out(data);
-	return &data->tracy_source_location;
-}
-
-int on_trace_event(PyObject* obj, PyFrameObject* frame, int what, PyObject *arg)
-{
-	ZoneScoped;
-	assert(PyGILState_Check());
-
-	switch (what)
+	try
 	{
-		case PyTrace_CALL:
+		if (what == PyTrace_CALL && frame != nullptr)
 		{
-			ZoneScopedN("PyTrace_CALL");
-
-			if (!frame)
-			{
-				// No frame -> nothing to attribute this call to.
-				break;
-			}
-
-			bool is_active = false;
-			TracySourceLocationData* source_index = nullptr;
-
-			// PyFrame_GetCode returns a strong reference; keep it alive only
-			// for this event and DECREF it once the GIL is back.
-			PyCodeObject* code = PyFrame_GetCode(frame);
-
-			{
-				py::gil_scoped_release release;
-
-				bool just_initialized;
-				ThreadData* thread_data = get_current_thread_data(frame, just_initialized);
-
-				source_index = get_source_index_from_code(code, is_active);
-
-				ProcessedFunctionData* data = nullptr;
-
-#ifdef PYTRACY_DEBUG
-				// Return value: New reference.
-				// Return a strong reference.
-				assert(!thread_data->is_during_event);
-				thread_data->is_during_event = true;
-				data = get_function_data(code);
-#endif
-
-				// If we are just initializing the stack, we don't want to push the current frame.
-				// This leads to a duplicate entry in the stack
-				if (!just_initialized)
-				{
-					TracyCZoneCtx ctx = pytracy_zone_start(source_index, is_active);
-#ifdef PYTRACY_DEBUG
-					thread_data->tracy_stack.push_back({ctx, is_active, data});
-#else
-					thread_data->tracy_stack.push_back({ctx, is_active});
-#endif
-				}
-
-#ifdef PYTRACY_DEBUG
-				thread_data->is_during_event = false;
-				print_stack(*thread_data, "After push");
-#endif
-			}
-
+			PyCodeObject* code = PyFrame_GetCode(frame); // strong reference
+			handle_enter(code, frame);
 			Py_DECREF(code);
-
-			break;
 		}
-		case PyTrace_EXCEPTION:
-			break;
-		case PyTrace_LINE:
-			break;
-		case PyTrace_RETURN:
+		else if (what == PyTrace_RETURN && frame != nullptr)
 		{
-			ZoneScopedN("PyTrace_RETURN");
-
-			bool _;
-			// See on_exit_c: never seed a fresh thread's stack from a
-			// return event.
-			ThreadData* thread_data = get_current_thread_data(nullptr, _, /*seed_call_stack=*/false);
-
-#ifdef PYTRACY_DEBUG
-			assert(!thread_data->is_during_event);
-			thread_data->is_during_event = true;
-			print_stack(*thread_data, "Befor pop");
-#endif
-
-			if (thread_data->tracy_stack.size() == 0)
-			{
-				// More returns than calls were traced for this thread (e.g.
-				// frames that existed before the hook was installed, or a
-				// foreign profiler interleaving with this one). Popping an
-				// empty stack reads out of bounds; ignore the stray event
-				// instead. This must NOT be a debug-only assert: in release
-				// builds it used to pop an empty std::deque and dereference
-				// uninitialized memory (segfault).
-				return 0;
-			}
-
-			const auto stack_data = thread_data->tracy_stack.back();
-			thread_data->tracy_stack.pop_back();
-			pytracy_zone_end(stack_data.tracyCtx);
-
-#ifdef PYTRACY_DEBUG
-			print_stack(*thread_data, "After pop");
-			thread_data->is_during_event = false;
-#endif
-
-			break;
+			PyCodeObject* code = PyFrame_GetCode(frame); // strong reference
+			handle_exit(code);
+			Py_DECREF(code);
 		}
-		case PyTrace_C_CALL:
-			break;
-		case PyTrace_C_EXCEPTION:
-			break;
-		case PyTrace_C_RETURN:
-			break;
-		case PyTrace_OPCODE:
-			break;
+	}
+	catch (const std::exception& e)
+	{
+		PyErr_SetString(PyExc_RuntimeError, e.what());
+		return -1;
 	}
 
 	return 0;
 }
 
-#if PYTRACY_USE_SYS_PROFILING
-#else
-// typedef PyObject *(*PyCFunction)(PyObject *, PyObject *);
-PyObject* on_trace_event_wrapper_c(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+// threading.setprofile() only accepts a Python callable. On the first event of
+// a new thread this replaces itself with the much cheaper C level hook.
+PyObject* thread_bootstrap_callback(PyObject*, PyObject* const* args, Py_ssize_t nargs)
 {
-	ZoneScoped;
-	assert(self == nullptr);
-
-	// The wrapper is invoked by the profiling machinery as
-	// wrapper(frame, event_str, arg). All of these are borrowed references,
-	// valid only for the duration of this call - never stored.
-	if (nargs < 2 || args[0] == nullptr || args[1] == nullptr ||
-	    !PyFrame_Check(args[0]) || !PyUnicode_Check(args[1]))
+	if (!state->enabled.load(std::memory_order_acquire))
 	{
-		// Malformed/unexpected callback invocation; skip it rather than
-		// reading through a garbage frame pointer.
+		PyEval_SetProfile(nullptr, nullptr);
+		Py_RETURN_NONE;
 	}
-	else
+
+	PyEval_SetProfile(on_profile_event, nullptr);
+
+	if (nargs >= 2 && PyFrame_Check(args[0]) && PyUnicode_Check(args[1]))
 	{
-		PyFrameObject* frame = (PyFrameObject*)args[0];
+		PyFrameObject* frame = reinterpret_cast<PyFrameObject*>(args[0]);
 
-		std::optional<int> what = std::nullopt;
-
-		PyObject* what_obj = args[1];
-
-		Py_ssize_t what_str_len = 0;
-		const char* what_str = PyUnicode_AsUTF8AndSize(what_obj, &what_str_len);
-
-		if (what_str != nullptr)
+		if (PyUnicode_CompareWithASCIIString(args[1], "call") == 0)
 		{
-			if (std::strncmp(what_str, "call", what_str_len) == 0){
-				what = PyTrace_CALL;
-			} else if (std::strncmp(what_str, "return", what_str_len) == 0){
-				what = PyTrace_RETURN;
-			}
-			// We are purposefully not checking other events, as we are not interested in them
-
-			if (what.has_value())
+			if (on_profile_event(nullptr, frame, PyTrace_CALL, nullptr) < 0)
 			{
-				try
-				{
-					on_trace_event(nullptr, frame, what.value(), nullptr);
-				}
-				catch(const std::exception& e)
-				{
-					std::cerr << e.what() << '\n';
-				}
+				return nullptr;
 			}
+		}
+		else if (PyUnicode_CompareWithASCIIString(args[1], "return") == 0)
+		{
+			on_profile_event(nullptr, frame, PyTrace_RETURN, nullptr);
 		}
 	}
 
-	PyTracyState& state = PyTracyState::the();
-	if (state.tracing_mode == TracingMode::All)
-	{
-		// on_trace_event_wrapper_c needs to return the next trace event function,
-		// which is on_trace_event_wrapper_c itself
-		Py_INCREF(state.on_trace_event_wrapped.ptr());
-		return state.on_trace_event_wrapped.ptr();
-	}
-	else if (state.tracing_mode == TracingMode::Disabled)
-	{
-		// unless we are about to change the mode, which means that we need to return None
-		Py_INCREF(Py_None);
-		Py_RETURN_NONE;
-	}
-	else
-	{
-		// Should not be reached
-		assert(false);
-		Py_RETURN_NONE;
-	}
+	Py_RETURN_NONE;
 }
-#endif
 
-static void initialize_call_stack(PyFrameObject* frame, ThreadData* thread_data)
+PyMethodDef thread_bootstrap_method = {"_thread_bootstrap", reinterpret_cast<PyCFunction>(reinterpret_cast<void*>(thread_bootstrap_callback)), METH_FASTCALL, nullptr};
+
+void install_hooks()
 {
-	ZoneScoped;
-	assert(PyGILState_Check());
-	assert(frame);
+	py::module_::import("threading").attr("setprofile")(py::handle(state->thread_bootstrap));
 
-	// PyFrameObject *PyFrame_GetBack(PyFrameObject *frame)
-    // Return value: New reference.
-    // Return a strong reference, or NULL if frame has no outer frame.
-	PyFrameObject* back = PyFrame_GetBack(frame);
+	state->session.fetch_add(1, std::memory_order_acq_rel);
+	state->enabled.store(true, std::memory_order_release);
 
-	if (back)
+	PyEval_SetProfile(on_profile_event, nullptr);
+}
+
+void remove_hooks()
+{
+	py::module_::import("threading").attr("setprofile")(py::none());
+	PyEval_SetProfile(nullptr, nullptr);
+}
+
+#endif // PYTRACY_USE_SYS_MONITORING
+
+void enable_tracing(bool enable)
+{
+	std::unique_lock<std::recursive_mutex> lock(state->control_mutex, std::defer_lock);
 	{
-		initialize_call_stack(back, thread_data);
-		Py_DECREF(back);
-	}
-
-	bool is_active = false;
-	TracySourceLocationData* source_index;
-	ProcessedFunctionData* data;
-
-	auto* code = PyFrame_GetCode(frame);
-	{
+		// Do not block on the mutex while holding the GIL.
 		py::gil_scoped_release release;
-		source_index = get_source_index_from_code(code, is_active);
-		data = get_function_data(code);
+		lock.lock();
 	}
-	Py_DECREF(code); // PyFrame_GetCode returned a strong reference
 
-#ifdef PYTRACY_DEBUG
-	print_stack(*thread_data, "Befor push");
-#endif
+	if (enable == state->enabled.load(std::memory_order_acquire))
+	{
+		return;
+	}
 
-	TracyCZoneCtx ctx = pytracy_zone_start(source_index, is_active);
+	if (enable)
+	{
+		install_hooks();
+		return;
+	}
 
-#ifdef PYTRACY_DEBUG
-	thread_data->tracy_stack.push_back({ctx, is_active, data});
-	print_stack(*thread_data, "After push");
-#else
-	thread_data->tracy_stack.push_back({ctx, is_active});
-#endif
+	state->enabled.store(false, std::memory_order_release);
+	state->session.fetch_add(1, std::memory_order_acq_rel);
+	// Close this thread's open zones now. Other threads close theirs when they
+	// next reach a hook.
+	current_thread();
+	remove_hooks();
 }
 
-static void set_tracing_internal(PyTracyState& state)
+void replace_filters(Filters filters)
 {
-	ZoneScoped;
-
-	// TODO: Consider mode changes during runtime
-	if (state.tracing_mode == TracingMode::Disabled)
 	{
-
-#if PYTRACY_USE_SYS_PROFILING
-		py::object monitoring = state.sys_module.attr("monitoring");
-		py::object events_enum = monitoring.attr("events");
-		py::object register_callback = monitoring.attr("register_callback");
-		py::object free_tool_id = monitoring.attr("free_tool_id");
-		py::object PROFILER_ID = monitoring.attr("PROFILER_ID");
-
-		register_callback(2, events_enum.attr("PY_START"), py::none());
-		register_callback(2, events_enum.attr("PY_RESUME"), py::none());
-		register_callback(2, events_enum.attr("PY_RETURN"), py::none());
-		register_callback(2, events_enum.attr("PY_UNWIND"), py::none());
-		register_callback(2, events_enum.attr("PY_YIELD"), py::none());
-		monitoring.attr("set_events")(2, 0);
-		
-		free_tool_id(2);
-#else
-		py::module threading_module = state.threading_module;
-		py::function setprofile = threading_module.attr("setprofile");
-
-		setprofile(py::none());
-		PyEval_SetProfile(NULL, NULL);
-#endif
+		std::unique_lock lock(state->filters_mutex);
+		state->filters = std::move(filters);
+		state->filter_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
-	else if (state.tracing_mode == TracingMode::All)
+
+	if (state->enabled.load(std::memory_order_acquire))
 	{
-#if PYTRACY_USE_SYS_PROFILING
-		py::object monitoring = state.sys_module.attr("monitoring");
-		py::object PROFILER_ID = monitoring.attr("PROFILER_ID");
-
-		monitoring.attr("use_tool_id")(PROFILER_ID, "pytracy");
-
-		py::object events_enum = monitoring.attr("events");
-		py::object evs = events_enum.attr("PY_START")
-					   | events_enum.attr("PY_RESUME")
-					   | events_enum.attr("PY_RETURN")
-					   | events_enum.attr("PY_UNWIND")
-					   | events_enum.attr("PY_YIELD");
-
-		monitoring.attr("set_events")(PROFILER_ID, evs);
-
-		auto register_callback = monitoring.attr("register_callback");
-		register_callback(2, events_enum.attr("PY_START"), state.on_enter_wrapped);
-		register_callback(2, events_enum.attr("PY_RESUME"), state.on_enter_wrapped);
-		register_callback(2, events_enum.attr("PY_RETURN"), state.on_exit_wrapped);
-		register_callback(2, events_enum.attr("PY_UNWIND"), state.on_exit_wrapped);
-		register_callback(2, events_enum.attr("PY_YIELD"), state.on_exit_wrapped);
-
-#else
-		assert(PyGILState_Check());
-
-		py::module threading_module = state.threading_module;
-		py::function setprofile = threading_module.attr("setprofile");
-
-		PyObject_CallFunctionObjArgs(setprofile.ptr(), state.on_trace_event_wrapped, NULL);
-		PyEval_SetProfile(on_trace_event, NULL);
+		// Zones are only opened for unfiltered code, so start over: every
+		// thread closes its zones and reopens those the new filters keep.
+		state->session.fetch_add(1, std::memory_order_acq_rel);
+		current_thread();
+#if PYTRACY_USE_SYS_MONITORING
+		sys_monitoring().attr("restart_events")();
 #endif
-
-	}
-	else
-	{
-		// Should not be reached
-		assert(false);
 	}
 }
 
-static py::none set_tracing_mode(int _mode)
+void set_filtering_mode(bool stdlib, bool third_party, bool user)
 {
-	ZoneScoped;
-
-	if (_mode < 0 || _mode > 2)
-	{
-		throw std::invalid_argument("Invalid tracing mode");
-	}
-
-	TracingMode mode = static_cast<TracingMode>(_mode);
-
-	PyTracyState& state = PyTracyState::the();
-
-	if (state.tracing_mode == mode)
-	{
-		return py::none();
-	}
-
-	state.tracing_mode = mode;
-
-	set_tracing_internal(state);
-
-	return py::none();
+	Filters filters;
+	filters.ignore_stdlib = stdlib;
+	filters.ignore_third_party = third_party;
+	filters.ignore_user = user;
+	replace_filters(std::move(filters));
 }
 
-// filtered_out_folders() -> List[str]: ...
+void set_filtered_out_folders(const py::list& folders)
+{
+	Filters filters;
+	filters.use_custom_folders = true;
+
+	for (const auto& folder : folders)
+	{
+		if (!py::isinstance<py::str>(folder))
+		{
+			throw std::invalid_argument("All elements of the list must be strings");
+		}
+		filters.custom_folders.push_back(folder.cast<std::string>());
+		filters.normalized_custom_folders.push_back(normalize_path(filters.custom_folders.back()));
+	}
+
+	replace_filters(std::move(filters));
+}
+
 py::list get_filtered_out_folders()
 {
-	ZoneScoped;
+	Filters filters;
+	{
+		std::shared_lock lock(state->filters_mutex);
+		filters = state->filters;
+	}
 
 	py::list result;
 
-	PyTracyState& state = PyTracyState::the();
-
-	std::vector<std::string> paths;
+	if (filters.use_custom_folders)
 	{
-		SharedLock lock(state.filter_list_mutex);
-		paths.assign(state.filter_list.begin(), state.filter_list.end());
+		for (const auto& folder : filters.custom_folders)
+		{
+			result.append(folder);
+		}
+		return result;
 	}
 
-	for (const auto& path : paths)
+	if (filters.ignore_stdlib)
 	{
-		result.append(path);
+		for (const auto& folder : state->stdlib_folders)
+		{
+			result.append(folder);
+		}
+	}
+
+	if (filters.ignore_third_party)
+	{
+		for (const auto& entry : py::list(py::module_::import("sys").attr("path")))
+		{
+			if (!py::isinstance<py::str>(entry))
+			{
+				continue;
+			}
+			const std::string folder = entry.cast<std::string>();
+			if (is_third_party_path(normalize_path(folder) + PATH_SEPARATOR))
+			{
+				result.append(folder);
+			}
+		}
 	}
 
 	return result;
 }
 
-// set_filtered_out_folders(files: List[str]) -> None: ...
-py::none set_filtered_out_folders(py::list files)
+void log_message(const std::string& message)
 {
-	ZoneScoped;
-
-	PyTracyState& state = PyTracyState::the();
-
-	// Ensure that files are all strings
-	for (const auto& path : files)
+	// Tracy stores message lengths in 16 bits. Cut on a UTF-8 boundary.
+	size_t size = message.size();
+	if (size >= 0xFFFF)
 	{
-		if (!py::isinstance<py::str>(path))
+		size = 0xFFFE;
+		while (size > 0 && (static_cast<unsigned char>(message[size]) & 0xC0) == 0x80)
 		{
-			throw std::invalid_argument("All elements of the list must be strings");
+			--size;
 		}
 	}
+	TracyMessage(message.data(), size);
+}
 
-	std::unordered_set<std::string> new_filter_list;
-	for (const auto& path : files)
+void initialize_state()
+{
+	if (state != nullptr)
 	{
-		new_filter_list.insert(path.cast<std::string>());
+		return;
 	}
 
+	auto new_state = std::make_unique<State>();
+
+	// os.__file__ lives in the standard library directory on every platform.
+	py::object os_path = py::module_::import("os").attr("path");
+	const std::string stdlib = os_path.attr("dirname")(py::module_::import("os").attr("__file__")).cast<std::string>();
+	new_state->stdlib_folders.push_back(stdlib);
+	new_state->normalized_stdlib_folders.push_back(normalize_path(stdlib));
+
+#if PYTRACY_USE_SYS_MONITORING
+	for (size_t i = 0; i < EVENT_COUNT; ++i)
 	{
-		ExclusiveLock lock(state.filter_list_mutex);
-		state.filter_list = std::move(new_filter_list);
+		new_state->callbacks[i] = PyCFunction_New(&event_bindings[i].method, nullptr);
+		if (new_state->callbacks[i] == nullptr)
+		{
+			throw py::error_already_set();
+		}
 	}
+	new_state->disable = py::object(py::module_::import("sys").attr("monitoring").attr("DISABLE")).release().ptr();
+#else
+	new_state->thread_bootstrap = PyCFunction_New(&thread_bootstrap_method, nullptr);
+	if (new_state->thread_bootstrap == nullptr)
+	{
+		throw py::error_already_set();
+	}
+#endif
 
-	mark_function_is_filtered_out_dirty(state);
-
-	return py::none();
+	state = new_state.release();
 }
 
-py::none enable_tracing(bool enable)
+} // namespace
+
+PYBIND11_MODULE(pytracy, m, py::mod_gil_not_used())
 {
-	ZoneScoped;
-
-	TracingMode mode = enable ? TracingMode::All : TracingMode::Disabled;
-	set_tracing_mode(static_cast<int>(mode));
-
-	return py::none();
-}
-
-py::none pytracy_log_message(const std::string& message)
-{
-	TracyMessage(message.c_str(), message.length());
-	return py::none();
-}
-
-PYBIND11_MODULE(pytracy, m, py::mod_gil_not_used()) {
 	m.doc() = "Tracy Profiler bindings for Python";
-	m.def("enable_tracing", &enable_tracing, "Sets Tracy Profiler tracing mode");
 
-	m.def("set_filtered_out_folders", &set_filtered_out_folders, "Sets which folders should be ignored while profiling");
-	m.def("get_filtered_out_folders", &get_filtered_out_folders, "Returns a list of filtered out folders");
+	initialize_state();
 
-	m.def("set_filtering_mode", &set_filtering_mode, "Sets the filtering mode for the profiler");
-	m.def("log", &pytracy_log_message, "Log a message using TracyMessage api");
-
-	// Initialize the state
-	PyTracyState& state = PyTracyState::the();
-};
+	m.def("enable_tracing", &enable_tracing, py::arg("enabled"), "Starts or stops tracing");
+	m.def("set_filtering_mode", &set_filtering_mode, py::arg("stdlib"), py::arg("third_party"), py::arg("user"), "Sets which categories of code are not traced");
+	m.def("set_filtered_out_folders", &set_filtered_out_folders, py::arg("files"), "Sets which folders are not traced");
+	m.def("get_filtered_out_folders", &get_filtered_out_folders, "Returns the folders which are not traced");
+	m.def("log", &log_message, py::arg("message"), "Logs a message using the TracyMessage API");
+}

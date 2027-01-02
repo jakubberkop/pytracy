@@ -1,105 +1,92 @@
+// Path filtering and string helpers.
 #pragma once
 
-#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
-class SharedLock
+#ifdef _WIN32
+inline constexpr char PATH_SEPARATOR = '\\';
+#else
+inline constexpr char PATH_SEPARATOR = '/';
+#endif
+
+// Makes paths comparable: Windows paths ignore case and accept both slashes.
+inline std::string normalize_path(std::string path)
 {
-public:
-	SharedLock(SharedLockableBase(std::shared_mutex)& mutex) : mutex(mutex)
+#ifdef _WIN32
+	for (char& c : path)
 	{
-		mutex.lock_shared();
+		if (c == '/')
+		{
+			c = '\\';
+		}
+		else if (c >= 'A' && c <= 'Z')
+		{
+			c = static_cast<char>(c - 'A' + 'a');
+		}
 	}
+#endif
+	return path;
+}
 
-	~SharedLock()
-	{
-		mutex.unlock_shared();
-	}
-private:
-	SharedLockableBase(std::shared_mutex)& mutex;
-};
-
-class ExclusiveLock
+// Whether `path` is `folder` itself or lies inside it: "/a/app" does not
+// contain "/a/app2/x.py". Both must be normalized.
+inline bool is_in_folder(std::string_view path, std::string_view folder)
 {
-public:
-	ExclusiveLock(SharedLockableBase(std::shared_mutex)& mutex) : mutex(mutex)
-	{
-		mutex.lock();
-	}
-
-	~ExclusiveLock()
-	{
-		mutex.unlock();
-	}
-private:
-	SharedLockableBase(std::shared_mutex)& mutex;
-};
-
-inline bool starts_with(const std::string_view& str, const std::string_view& prefix)
-{
-	const size_t prefix_size = prefix.size();
-
-	if (str.size() < prefix_size)
+	// An empty folder would match every path - never treat it as a filter.
+	if (folder.empty() || !path.starts_with(folder))
 	{
 		return false;
 	}
-	
-	for (size_t i = 0; i < prefix_size; i++)
-	{
-		if (str[i] != prefix[i])
-		{
-			return false;
-		}
-	}
 
-	return true;
+	return path.size() == folder.size()
+		|| folder.back() == PATH_SEPARATOR
+		|| path[folder.size()] == PATH_SEPARATOR;
 }
 
-bool path_in_excluded_folder(const std::string_view& path, const std::unordered_set<std::string>& filter_list)
+inline bool is_in_any_folder(std::string_view path, const std::vector<std::string>& folders)
 {
-	for (const auto& filter_path : filter_list)
+	for (const auto& folder : folders)
 	{
-		// An empty prefix would match every path, silently disabling all
-		// profiling - never treat one as a filter.
-		if (filter_path.empty())
-		{
-			continue;
-		}
-
-		if (starts_with(path, filter_path))
+		if (is_in_folder(path, folder))
 		{
 			return true;
 		}
 	}
-
 	return false;
 }
 
-static bool is_path_acceptable(const std::string_view& path, const std::unordered_set<std::string>& filter_list)
+// Whether a normalized path belongs to an installed package.
+inline bool is_third_party_path(std::string_view path)
 {
-	if (path.empty() || path[0] == '<')
-		return false;
-
-	return !path_in_excluded_folder(path, filter_list);
+	for (std::string_view name : {std::string_view("site-packages"), std::string_view("dist-packages")})
+	{
+		for (size_t at = path.find(name); at != std::string_view::npos; at = path.find(name, at + 1))
+		{
+			const size_t end = at + name.size();
+			if (at > 0 && path[at - 1] == PATH_SEPARATOR && end < path.size() && path[end] == PATH_SEPARATOR)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
-std::string replace_all(const std::string& str, const std::string& from, const std::string& to)
+inline std::string replace_all(const std::string& str, std::string_view from, std::string_view to)
 {
 	std::string result;
 	result.reserve(str.size());
 
 	size_t start = 0;
-	size_t end = str.find(from);
-
-	while (end != std::string::npos)
+	for (size_t end = str.find(from); end != std::string::npos; end = str.find(from, start))
 	{
 		result.append(str, start, end - start);
 		result.append(to);
-
 		start = end + from.size();
-		end = str.find(from, start);
 	}
 
-	result.append(str, start, end);
-
+	result.append(str, start);
 	return result;
 }

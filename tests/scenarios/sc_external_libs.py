@@ -10,7 +10,7 @@ import json
 import sqlite3
 import zlib
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -54,6 +54,7 @@ def numpy_eigh_small():
 
 
 def failing_call(i):
+	sum(WORK)
 	if i % 2 == 0:
 		raise ValueError(i)
 	return i

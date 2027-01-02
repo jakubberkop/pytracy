@@ -6,24 +6,29 @@ one zone, otherwise stacks drift and later zones mis-nest or leak.
 
 import asyncio
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
 pytracy.enable_tracing(True)
 
 def step_gen(i):
+	sum(WORK)
 	return i * 10
 
 def gen(n):
 	for i in range(n):
 		yield step_gen(i)
+	sum(WORK)
 
 def coro_step(i):
+	sum(WORK)
 	return i * i
 
 async def coro_worker(i):
+	sum(WORK)
 	await asyncio.sleep(0)
+	sum(WORK)
 	return coro_step(i)
 
 async def amain(n):

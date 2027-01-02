@@ -9,7 +9,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON_BIN="${1:-$REPO_ROOT/venv313/bin/python}"
+PYTHON_BIN="${1:-python3}"
 
 # Memcheck slows everything down by orders of magnitude; give the Tracy
 # client worker plenty of time to flush before process exit.
@@ -22,13 +22,10 @@ VALGRIND_FLAGS=(
 	--show-leak-kinds=definite
 	# Actual memory ERRORS (invalid read/write/free, uninitialized branches)
 	# fail the run via exit code. Leak kinds are reported but never fail:
-	# pytracy intentionally leaks ProcessedFunctionData / ThreadData /
-	# PyTracyState singletons for process lifetime, and CPython itself
-	# reports many benign "possibly lost" blocks at shutdown (see
-	# scripts/pytracy-valgrind.supp for suppressed known allocations).
+	# pytracy keeps its per-function records for the life of the process, and
+	# CPython itself reports many benign "possibly lost" blocks at shutdown.
 	--error-exitcode=97
 	--errors-for-leak-kinds=none
-	--suppressions="$REPO_ROOT/scripts/pytracy-valgrind.supp"
 	--track-origins=yes
 	-s
 	--num-callers=24

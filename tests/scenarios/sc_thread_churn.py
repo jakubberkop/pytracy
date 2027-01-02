@@ -6,7 +6,7 @@ a new thread, causing bogus pops and crashes on an empty deque.
 
 import threading
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -16,6 +16,7 @@ N_THREADS = 64
 ITERS = 50
 
 def test_function():
+	sum(WORK)
 	pass
 
 def worker():

@@ -1,111 +1,131 @@
-# This workflow will upload a Python Package using Twine when a release is created
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python#publishing-to-package-registries
-
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
+# Builds wheels and the sdist on every push to master, so packaging breakage is
+# found early. Publishing to PyPI only happens for a published GitHub release,
+# and only after the whole test suite has passed.
 
 name: Upload Python Package
 
-on: 
+on:
   release:
-    types: [created]
+    types: [published]
   push:
     branches:
       - master
-
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build_wheels_windows:
-    runs-on: windows-2022
+  tests:
+    if: github.event_name == 'release'
+    uses: ./.github/workflows/tests.yml
+
+  build_wheels:
+    name: Wheels / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
-        # NOTE: 3.16 wheels are picked up automatically on Linux through
-        # cibuildwheel's cpython-prerelease enable (pyproject.toml) as soon
-        # as pre-releases become available.
-        python-version: ["3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t", "3.15", "3.15t"]
+        os: [ubuntu-latest, windows-2022, macos-latest]
 
     steps:
-    - uses: actions/checkout@v4.2.2
+    - uses: actions/checkout@v7
       with:
         submodules: true
 
-    - name: Setup Python
-      uses: actions/setup-python@v5
+    # Targets and the smoke test are configured in pyproject.toml.
+    - uses: pypa/cibuildwheel@v4.4.0
       with:
-        python-version: ${{ matrix.python-version }}
-        allow-prereleases: true
+        output-dir: dist
 
-    - name: Install dependencies
-      run: pip install build
-
-    - name: Build wheels
-      run: pip wheel . --no-deps --wheel-dir dist
-
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
-        name: wheel-windows-${{ matrix.python-version }}
-        path: dist
+        name: wheel-${{ matrix.os }}
+        path: dist/*.whl
 
-  build_wheels_linux:
+  build_sdist:
+    name: Source distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-    - uses: actions/checkout@v4.2.2
+    - uses: actions/checkout@v7
       with:
         submodules: true
 
-    - name: Set up Python
-      uses: actions/setup-python@v5.3.0
-
-    - name: Install dependencies
-      run: pip install build twine cibuildwheel==3.1.4
-
-    - name: Build wheels
-      run: python -m cibuildwheel --output-dir wheelhouse
-
-    - uses: actions/upload-artifact@v4
+    - uses: actions/setup-python@v7
       with:
-        path: ./wheelhouse/*.whl
-        name: wheel-linux
+        python-version: "3.14"
+
+    # The sdist includes the Tracy client sources (see MANIFEST.in), so it
+    # installs without git or network access.
+    - name: Build sdist
+      run: |
+        pip install build twine
+        python -m build --sdist --outdir dist
+        twine check dist/*
+
+    - name: Install from the sdist and smoke test it
+      run: |
+        python -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz
+        cp -r tests "$RUNNER_TEMP/tests"
+        cd "$RUNNER_TEMP"
+        venv/bin/python -m unittest tests.test_api -v
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: wheel-sdist
+        path: dist/*.tar.gz
 
   upload_all:
-    needs: [build_wheels_windows, build_wheels_linux]
-    permissions:
-      id-token: write
-    runs-on: ubuntu-latest
-
+    name: Publish to PyPI
+    needs: [tests, build_wheels, build_sdist]
     if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    # PyPI Trusted Publishing: no API token, and the files get provenance
+    # attestations. The publisher registered on PyPI must name this workflow
+    # file and this environment.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pytracy
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
-    - uses: actions/download-artifact@v4
+    - uses: actions/checkout@v7
+
+    - name: Check the release tag matches the package version
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
+        if [ "${TAG#v}" != "$version" ]; then
+          echo "::error::Release tag $TAG does not match version $version in pyproject.toml"
+          exit 1
+        fi
+
+    - uses: actions/download-artifact@v8
       with:
         pattern: wheel-*
         path: dist
         merge-multiple: true
 
-    - uses: actions/checkout@v4.2.2
-      with:
-        submodules: true
-
-    - name: Set up Python
-      uses: actions/setup-python@v5.3.0
-
-    - name: Install dependencies
-      run: pip install build twine
-
-    # The sdist vendors the Tracy client sources (see MANIFEST.in), so it
-    # installs without git/network and can be published alongside wheels.
-    - name: Build sdist
-      run: python -m build --sdist --outdir dist
-
-    - name: Publish to PyPI
+    # pip takes the version from the file, so every file must carry it.
+    - name: Check the version of every file
       env:
-        TWINE_USERNAME: __token__
-        TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN_PRODUCTION }}
-      run: 
-        twine upload dist/* --repository-url https://upload.pypi.org/legacy/ --skip-existing
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        ls dist
+        for file in dist/*; do
+          case "${file#dist/}" in
+            "pytracy-${TAG#v}-"*.whl | "pytracy-${TAG#v}.tar.gz") ;;
+            *) echo "::error::$file is not version ${TAG#v}"; exit 1 ;;
+          esac
+        done
+
+    - uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        skip-existing: true

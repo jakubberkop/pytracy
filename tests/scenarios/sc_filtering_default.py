@@ -6,7 +6,7 @@ directory) - nothing from site-packages or the stdlib may leak through.
 
 from pathlib import Path
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -14,6 +14,7 @@ import pytracy
 pytracy.enable_tracing(True)
 
 def mine():
+	sum(WORK)
 	pass
 
 if __name__ == "__main__":

@@ -10,9 +10,9 @@ account:
   numbers taken under contention are easy to spot.
 
 Usage:
-    python utils/perf_compare.py [iterations] [repeats]
+    python scripts/perf_compare.py [iterations] [repeats]
 
-Defaults: 20,000,000 iterations, 3 repeats.
+Defaults: 20,000,000 iterations (two calls each), 3 repeats.
 """
 
 import os
@@ -89,7 +89,7 @@ def cpu_model():
 
 
 def workload_loop(iterations):
-    # Mirrors utils/testPerf.py: two-level call chain, worst case for a
+    # A two-level call chain, worst case for a
     # profiler (every ns is bookkeeping).
     def b(i):
         pass
@@ -113,7 +113,8 @@ def best_of(repeats):
 
 
 def report_case(name, duration, load_before, load_after):
-    ns_per_call = duration / ITERATIONS * 1e9
+    # Every iteration makes two calls: a() and b().
+    ns_per_call = duration / (2 * ITERATIONS) * 1e9
     print(
         f"{name:<42} {duration:>8.3f} s   {ns_per_call:>6.0f} ns/call   "
         f"load {load_before[0]:.2f} -> {load_after[0]:.2f}"
@@ -146,32 +147,28 @@ def main():
     # Case 1: no profiling at all.
     measure("no profiling")
 
-    # Case 2: interpreter profiler API with an empty callback - isolates
-    # the overhead of the Python-side profiling machinery itself.
-    if new_api:
-        E = sys.monitoring.events
-        sys.monitoring.use_tool_id(5, "perf-empty")
-        sys.monitoring.set_events(5, E.PY_START | E.PY_RETURN)
-
-        def empty_callback(*args):
-            return None
-
-        sys.monitoring.register_callback(5, E.PY_START, empty_callback)
-        sys.monitoring.register_callback(5, E.PY_RETURN, empty_callback)
-        try:
-            measure("empty callback (sys.monitoring)")
-        finally:
-            sys.monitoring.set_events(5, 0)
-            sys.monitoring.free_tool_id(5)
-    else:
-        def empty_profile(frame, event, arg):
-            return None
-
-        sys.setprofile(empty_profile)
-        try:
-            measure("empty callback (sys.setprofile)")
-        finally:
-            sys.setprofile(None)
+    # Case 2: the interpreter's profiling API with callbacks that do nothing.
+    # "".format is a C function that accepts any arguments, so it shows the
+    # bare cost of the hook. An empty Python function is measured too, as the
+    # cost of a hook written in Python.
+    for label, callback in (("no-op C callback", "".format), ("empty Python callback", lambda *args: None)):
+        if new_api:
+            E = sys.monitoring.events
+            sys.monitoring.use_tool_id(5, "perf-empty")
+            sys.monitoring.register_callback(5, E.PY_START, callback)
+            sys.monitoring.register_callback(5, E.PY_RETURN, callback)
+            sys.monitoring.set_events(5, E.PY_START | E.PY_RETURN)
+            try:
+                measure(label)
+            finally:
+                sys.monitoring.set_events(5, 0)
+                sys.monitoring.free_tool_id(5)
+        else:
+            sys.setprofile(callback)
+            try:
+                measure(label)
+            finally:
+                sys.setprofile(None)
 
     # Case 3: full pytracy tracing enabled.
     import pytracy
@@ -181,6 +178,8 @@ def main():
     try:
         api = "sys.monitoring" if new_api else "sys.setprofile"
         measure(f"pytracy enabled ({api})")
+        pytracy.set_filtered_out_folders([__file__])
+        measure("pytracy enabled, code filtered out")
     finally:
         pytracy.enable_tracing(False)
 

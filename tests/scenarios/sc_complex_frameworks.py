@@ -12,7 +12,7 @@ import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -28,9 +28,11 @@ def numpy_kernel(a):
 	return a @ a.T
 
 def task_body(i):
+	sum(WORK)
 	return i * i
 
 def db_step(cur):
+	sum(WORK)
 	cur.execute("SELECT 1 + 1").fetchall()
 
 async def amain(n):

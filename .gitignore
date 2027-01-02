@@ -168,5 +168,7 @@ x64/
 *.vcxproj.user
 
 *.pdb
-# Vendored Tracy checkout (scripts/vendor_tracy.sh)
-/tracy/
+
+# Local editor settings and virtual environments
+.vscode/
+venv*/

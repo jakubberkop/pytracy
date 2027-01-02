@@ -11,8 +11,8 @@ Tool locations can be overridden with:
     TRACY_CSVEXPORT_BIN  (default: build/tools/csvexport/tracy-csvexport)
 
 Build them from a Tracy checkout with (see scripts/build_tracy_tools.sh):
-    cmake -S tracy/capture   -B build/tools/capture   -DCMAKE_BUILD_TYPE=Release && cmake --build build/tools/capture
-    cmake -S tracy/csvexport -B build/tools/csvexport -DCMAKE_BUILD_TYPE=Release && cmake --build build/tools/csvexport
+    cmake -S 3rdparty/tracy/capture   -B build/tools/capture   -DCMAKE_BUILD_TYPE=Release && cmake --build build/tools/capture
+    cmake -S 3rdparty/tracy/csvexport -B build/tools/csvexport -DCMAKE_BUILD_TYPE=Release && cmake --build build/tools/csvexport
 """
 
 import os
