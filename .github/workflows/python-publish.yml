@@ -84,6 +84,15 @@ jobs:
     needs: [tests, build_wheels, build_sdist]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    # PyPI Trusted Publishing: no API token, and the files get provenance
+    # attestations. The publisher registered on PyPI must name this workflow
+    # file and this environment.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pytracy
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
     - uses: actions/checkout@v7
@@ -104,7 +113,19 @@ jobs:
         path: dist
         merge-multiple: true
 
+    # pip takes the version from the file, so every file must carry it.
+    - name: Check the version of every file
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        ls dist
+        for file in dist/*; do
+          case "${file#dist/}" in
+            "pytracy-${TAG#v}-"*.whl | "pytracy-${TAG#v}.tar.gz") ;;
+            *) echo "::error::$file is not version ${TAG#v}"; exit 1 ;;
+          esac
+        done
+
     - uses: pypa/gh-action-pypi-publish@release/v1
       with:
-        password: ${{ secrets.PYPI_API_TOKEN_PRODUCTION }}
         skip-existing: true
