@@ -14,7 +14,7 @@ With minimal setup, PyTracy lets you capture detailed profiling data from Python
 * **Multithreading support** – works with multithreaded applications, including free-threaded Python.
 * **Seamless integration** – profiling results show up directly in the Tracy GUI.
 
-Supported platforms: **Windows and Linux** (macOS is not supported).
+Supported platforms: **Windows, Linux and macOS** (macOS is built from source).
 Supported Python versions: **3.11 – 3.15**, including free-threaded builds
 (3.16 pre-releases are tested on a best-effort basis). On Python 3.12+ pytracy
 uses the low-overhead
@@ -22,6 +22,10 @@ uses the low-overhead
 
 Wheels are published for x86-64 Windows and Linux. Free-threaded 3.13 has no
 wheel and is built from the source distribution.
+
+There are no macOS wheels, so installing there needs CMake and a C++20
+compiler. A macOS build announces itself only to a Tracy viewer on the same
+machine; to view from another one, connect to the Mac's address in the viewer.
 
 ## Installation
 
@@ -118,7 +122,6 @@ The package ships type stubs (`py.typed`), so all functions are visible to type 
   threads close theirs the next time they run a traced event.
 
 ## Limitations
-* **macOS is not supported** (no wheels are built or published).
 * **Multiprocessing is not supported**.
 * **greenlet / gevent** switches stacks behind the profiler's back, so zones
   will not nest correctly.

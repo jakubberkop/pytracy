@@ -4,7 +4,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -15,7 +15,7 @@ for module, folder in (
 	("package", root / "site-packages"),
 ):
 	folder.mkdir()
-	(folder / f"{module}.py").write_text(f"def in_{module}():\n\tpass\n")
+	(folder / f"{module}.py").write_text(f"def in_{module}():\n\tsum(range(200))\n")
 	sys.path.append(str(folder))
 
 import app
@@ -23,12 +23,15 @@ import app2
 import package
 
 def after_ignoring_user():
+	sum(WORK)
 	pass
 
 def filtered_then_traced():
+	sum(WORK)
 	pass
 
 def traced_then_filtered():
+	sum(WORK)
 	pass
 
 def call_filtered(function, filtered):

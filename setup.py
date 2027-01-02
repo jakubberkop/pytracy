@@ -56,7 +56,7 @@ class CMakeBuildExt(build_ext):
 			# Elsewhere, TLS descriptors at least make the call cheaper.
 			if platform.libc_ver()[0] == "glibc":
 				tls_flags = ["-ftls-model=initial-exec"]
-			elif compiler_accepts("-mtls-dialect=gnu2"):
+			elif sys.platform == "linux" and compiler_accepts("-mtls-dialect=gnu2"):
 				tls_flags = ["-mtls-dialect=gnu2"]
 			cxx_flags = " ".join([cxx_flags, *tls_flags])
 			if "musl" in (sysconfig.get_config_var("HOST_GNU_TYPE") or ""):
@@ -81,6 +81,21 @@ class CMakeBuildExt(build_ext):
 					print("Removing stale Tracy build cache...")
 					shutil.rmtree(tracy_build_dir, ignore_errors=True)
 
+		cmake_args = []
+		if sys.platform == "darwin":
+			# Tracy's discovery broadcast does not always arrive on macOS (never
+			# on CI runners), so announce to a viewer on this machine directly.
+			# Viewers elsewhere can still connect by address.
+			cxx_flags += """ '-DTRACY_CLIENT_ADDRESS="127.0.0.1"'"""
+			# Build Tracy for what the extension is built for, which for a
+			# universal2 interpreter is more than the CMake default.
+			archs = re.findall(r"-arch\s+(\S+)", os.getenv("ARCHFLAGS") or sysconfig.get_config_var("CFLAGS") or "")
+			if archs:
+				cmake_args.append(f"-DCMAKE_OSX_ARCHITECTURES={';'.join(dict.fromkeys(archs))}")
+			target = os.getenv("MACOSX_DEPLOYMENT_TARGET") or sysconfig.get_config_var("MACOSX_DEPLOYMENT_TARGET")
+			if target:
+				cmake_args.append(f"-DCMAKE_OSX_DEPLOYMENT_TARGET={target}")
+
 		# Extra compiler flags for the Tracy client, for the settings it only
 		# takes as macros, e.g. -DTRACY_CLIENT_ADDRESS.
 		cxx_flags = f"{cxx_flags} {os.getenv('PYTRACY_CXX_FLAGS', '')}".strip()
@@ -95,6 +110,7 @@ class CMakeBuildExt(build_ext):
 					'-DTRACY_NO_VERIFY=ON',
 					# Spelled out so a cached value from an earlier build is reset.
 					'-DTRACY_ONLY_LOCALHOST=OFF', '-DTRACY_NO_BROADCAST=OFF',
+					*cmake_args,
 					# Extra Tracy options, e.g. "-DTRACY_ONLY_LOCALHOST=ON".
 					*os.getenv("PYTRACY_CMAKE_ARGS", "").split()])
 		check_call(['cmake', '--build', tracy_build_dir, '--config', build_type, '--parallel'])

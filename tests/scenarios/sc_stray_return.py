@@ -6,11 +6,12 @@ an empty stack (which used to read out-of-bounds memory and crash release
 builds) or disabling tracing for everyone.
 """
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
 def helper(x):
+	sum(WORK)
 	return x * 2
 
 def work(n):

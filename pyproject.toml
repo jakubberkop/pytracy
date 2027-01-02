@@ -41,7 +41,7 @@ where = ["extra"]
 # 3.16 is built while it is in pre-release. Free-threaded 3.14+ is built by
 # default.
 enable = ["cpython-prerelease"]
-# Windows and Linux on x86-64 only; macOS is not supported.
+# Windows and Linux on x86-64 only; macOS is built from source.
 skip = ["*-win32", "*_i686", "*-win_arm64", "*aarch64", "*ppc64le", "*s390x", "*armv7l", "*riscv64", "*macosx*"]
 # Run against the installed wheel, outside the source tree.
 test-sources = ["tests"]

@@ -9,7 +9,7 @@ it was not closed by somebody else.
 import asyncio
 import time
 
-from _flush import hold
+from _flush import WORK, hold
 
 import pytracy
 
@@ -55,6 +55,7 @@ async def after_cancel():
 	time.sleep(PAUSE_S)
 
 def inside_session():
+	sum(WORK)
 	pass
 
 def toggling():

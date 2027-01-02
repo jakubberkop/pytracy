@@ -14,6 +14,8 @@ Requires the Tracy 0.15.1 profiler.
 - Filter folders match whole path components: ignoring `app` no longer ignores
   `app2`.
 - `set_filtering_mode(user=True)` now works; it used to be ignored.
+- macOS can be built from source and is tested. A macOS build announces itself
+  only to a Tracy viewer on the same machine.
 - The `robin_hood` dependency (archived upstream) was replaced by the standard
   library.
 - Filtered code no longer gets inactive zones, and on Python 3.12+ the
@@ -75,8 +77,7 @@ Requires the Tracy 0.15.1 profiler.
 
 ### Changed / Packaging
 - Version single-sourced in `pyproject.toml`; this release is marked **1.0.0**.
-- macOS wheels are no longer built or published (macOS was never tested);
-  classifiers now honestly declare Windows + Linux only.
+- macOS wheels are no longer built or published; macOS is built from source.
 - PEP 639 license expression (`license = "MIT"`) replaces the deprecated
   license classifier.
 - setup.py builds the Tracy submodule out of source; it no longer clones
